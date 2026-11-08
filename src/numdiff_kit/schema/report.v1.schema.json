@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/a2o-labs/numdiff-kit/schema/report.v1.schema.json",
+  "title": "numdiff-kit Report v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "status",
+    "within_threshold",
+    "exit_code",
+    "caller_thresholds",
+    "summary",
+    "first_divergence",
+    "a_env",
+    "b_env"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "numdiff-kit.report.v1"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pass", "diverged"]
+    },
+    "within_threshold": {
+      "type": "boolean"
+    },
+    "exit_code": {
+      "type": "integer",
+      "enum": [0, 1]
+    },
+    "caller_thresholds": {
+      "type": "object",
+      "required": ["max_abs", "max_ulp", "max_argmax_flips"],
+      "additionalProperties": false,
+      "properties": {
+        "max_abs": { "type": ["number", "null"] },
+        "max_ulp": { "type": ["integer", "null"] },
+        "max_argmax_flips": { "type": ["integer", "null"] }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "bitwise_equal",
+        "sha256_16_a",
+        "sha256_16_b",
+        "elements_differing_pct",
+        "max_abs",
+        "max_rel",
+        "max_ulp",
+        "argmax_flips",
+        "positions",
+        "modules_compared",
+        "modules_differing"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "bitwise_equal": { "type": "boolean" },
+        "sha256_16_a": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "sha256_16_b": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "elements_differing_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+        "max_abs": { "type": "number", "minimum": 0.0 },
+        "max_rel": { "type": "number", "minimum": 0.0 },
+        "max_ulp": { "type": "integer", "minimum": 0 },
+        "argmax_flips": { "type": "integer", "minimum": 0 },
+        "positions": { "type": "integer", "minimum": 1 },
+        "modules_compared": { "type": "integer", "minimum": 0 },
+        "modules_differing": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "first_divergence": {
+      "type": ["object", "null"]
+    },
+    "a_env": {
+      "type": "object"
+    },
+    "b_env": {
+      "type": "object"
+    }
+  }
+}

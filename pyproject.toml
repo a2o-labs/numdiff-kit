@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "numdiff-kit"
+version = "0.1.0rc1"
+description = "Single-variable numerical diff runner, layer-wise divergence locator, and allowlisted runtime fingerprinter for PyTorch inference."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "The numdiff-kit Authors"}
+]
+keywords = ["pytorch", "numerical-reproducibility", "ulp", "determinism", "inference", "ci"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "torch>=2.0",
+]
+
+[project.optional-dependencies]
+hf = [
+    "transformers>=4.36",
+]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+numdiff-kit = "numdiff_kit.cli:main"
+
+[project.urls]
+Repository = "https://github.com/a2o-labs/numdiff-kit"
+Issues = "https://github.com/a2o-labs/numdiff-kit/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+numdiff_kit = ["schema/*.json"]
