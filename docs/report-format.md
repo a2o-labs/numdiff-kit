@@ -13,12 +13,13 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
 `collect_fingerprint` enforces a closed schema (`ALLOWED_SCHEMA`). Only the following sections and keys are permitted:
 
 - **`schema_version`**: `"numdiff-kit.fingerprint.v1"`
+- **`run_device`**: Target execution device string (e.g., `"cpu"`, `"cuda"`, `"cuda:0"`), recording the actual device on which tensors are evaluated rather than the host's installed build backend.
 - **`framework`**:
   - `python_version`: Python interpreter version string.
   - `torch_version`: PyTorch package version string.
   - `torch_git_version`: PyTorch build git commit hash.
 - **`runtime`**:
-  - `backend`: `"cuda"`, `"rocm"`, or `"cpu"`.
+  - `backend`: PyTorch build/runtime backend (`"cuda"`, `"rocm"`, or `"cpu"`).
   - `driver_version`: Kernel module or driver version string (uses `/sys/module/amdgpu` sysfs fallback on AMD hosts when `rocm-smi` is unavailable).
   - `cuda_runtime`: CUDA runtime version or `null`.
   - `hip_runtime`: HIP/ROCm runtime version or `null`.
@@ -44,7 +45,7 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
   - `mkl_available`: Boolean.
 - **`determinism_switches`**:
   - `torch_deterministic_algorithms`: Boolean (`torch.are_deterministic_algorithms_enabled()`).
-  - `torch_deterministic_fill_uninitialized_memory`: Boolean.
+  - `torch_deterministic_fill_uninitialized_memory`: Boolean (`true` / `false`) when `torch.utils.deterministic.fill_uninitialized_memory` is present, or `null` when the installed PyTorch build does not expose that switch.
   - `cublas_workspace_config`: Normalized enum (`":4096:8"`, `":16:8"`, `"unset"`, or `"custom_set"`).
   - `cudnn_deterministic`: Boolean.
   - `cudnn_benchmark`: Boolean.
@@ -77,8 +78,12 @@ Produced by `numdiff-kit report <compare.json>` and validated against `src/numdi
 | `caller_thresholds` | `object` | `{ "max_abs": number\|null, "max_ulp": integer\|null, "max_argmax_flips": integer\|null }`. |
 | `summary` | `object` | Bitwise equality, 16-hex SHA-256 digests (`sha256_16_a`, `sha256_16_b`), `elements_differing_pct`, `max_abs`, `max_rel`, `max_ulp`, `argmax_flips`, `positions`, `modules_compared`, `modules_differing`. |
 | `first_divergence` | `object \| null` | First leaf module in execution order whose output differs, including its `max_abs`, `max_ulp`, `elements_differing_pct`, and optional GEMM `row_sweep`. |
-| `a_env` | `object` | Allowlisted `numdiff-kit.fingerprint.v1` of artifact A. |
-| `b_env` | `object` | Allowlisted `numdiff-kit.fingerprint.v1` of artifact B. |
+| `a_env` | `object` | Allowlisted `numdiff-kit.fingerprint.v1` of artifact A, with required `"run_device"` populated from `config.device`. |
+| `b_env` | `object` | Allowlisted `numdiff-kit.fingerprint.v1` of artifact B, with required `"run_device"` populated from `config.device`. |
+
+### Interpreting `max_ulp` Alongside `max_abs`
+
+In IEEE-754 floating-point arithmetic, the spacing of one ULP (Unit in the Last Place) scales with exponent magnitude. Near zero, one float32 ULP is extremely small, so two values on either side of zero or near zero can be separated by a large ULP count while their absolute difference (`max_abs`) remains negligible. Always read `max_ulp` together with `max_abs`.
 
 ---
 
@@ -88,4 +93,4 @@ Produced by `numdiff-kit report <compare.json>` and validated against `src/numdi
 
 - **`0`**: Output matches bitwise (when no threshold flags are given) or satisfies all caller-supplied threshold flags (`--max-abs-threshold`, `--max-ulp-threshold`, `--max-argmax-flips`).
 - **`1`**: Output diverges beyond caller-supplied thresholds (or differs by 1+ ULP when no threshold flags are given).
-- **`2`**: Usage error, unreadable/missing input file, or schema validation failure.
+- **`2`**: Usage error, unreadable/missing input file, untrusted `.pt` rejected under `weights_only=True`, or schema validation failure.

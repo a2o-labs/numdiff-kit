@@ -107,7 +107,10 @@ def validate_report_schema(doc: Mapping[str, Any]) -> None:
         env_obj = doc[env_key]
         if not isinstance(env_obj, Mapping):
             raise ValueError(f"{env_key} must be an object")
-        if env_obj:
+        run_dev = env_obj.get("run_device")
+        if not isinstance(run_dev, str) or not run_dev.strip():
+            raise ValueError(f"{env_key}.run_device is required and must be a non-empty string")
+        if len(env_obj) > 1 or "schema_version" in env_obj:
             validate_fingerprint_allowlist(env_obj)
 
 
@@ -231,11 +234,12 @@ def render_markdown_report(report_doc: Mapping[str, Any]) -> str:
             "",
             "| Field | Artifact A | Artifact B |",
             "|---|---|---|",
+            f"| Run Device (`run_device`) | `{a_env.get('run_device')}` | `{b_env.get('run_device')}` |",
             f"| Python | `{a_env.get('framework', {}).get('python_version')}` | `{b_env.get('framework', {}).get('python_version')}` |",
             f"| PyTorch | `{a_env.get('framework', {}).get('torch_version')}` | `{b_env.get('framework', {}).get('torch_version')}` |",
-            f"| Backend | `{a_env.get('runtime', {}).get('backend')}` | `{b_env.get('runtime', {}).get('backend')}` |",
-            f"| Accelerator Arch | `{a_env.get('accelerator', {}).get('arch_name')}` | `{b_env.get('accelerator', {}).get('arch_name')}` |",
-            f"| Topology Category | `{a_env.get('topology', {}).get('category')}` | `{b_env.get('topology', {}).get('category')}` |",
+            f"| Torch Build Backend | `{a_env.get('runtime', {}).get('backend')}` | `{b_env.get('runtime', {}).get('backend')}` |",
+            f"| Host Accelerator Arch | `{a_env.get('accelerator', {}).get('arch_name')}` | `{b_env.get('accelerator', {}).get('arch_name')}` |",
+            f"| Host Topology Category | `{a_env.get('topology', {}).get('category')}` | `{b_env.get('topology', {}).get('category')}` |",
             "",
         ]
     )

@@ -75,10 +75,18 @@
       "type": ["object", "null"]
     },
     "a_env": {
-      "type": "object"
+      "type": "object",
+      "required": ["run_device"],
+      "properties": {
+        "run_device": { "type": "string", "minLength": 1 }
+      }
     },
     "b_env": {
-      "type": "object"
+      "type": "object",
+      "required": ["run_device"],
+      "properties": {
+        "run_device": { "type": "string", "minLength": 1 }
+      }
     }
   }
 }

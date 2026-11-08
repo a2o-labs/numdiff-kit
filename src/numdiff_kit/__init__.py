@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0rc1"
+__version__ = "0.1.0rc2"
 
 from .compare import compare_saved, diff_stats, evaluate_thresholds, first_divergence, ord32, row_sweep
 from .fingerprint import ALLOWED_SCHEMA, collect_fingerprint, validate_fingerprint_allowlist

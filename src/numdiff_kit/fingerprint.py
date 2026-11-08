@@ -30,6 +30,7 @@ FINGERPRINT_SCHEMA_VERSION = "numdiff-kit.fingerprint.v1"
 ALLOWED_SCHEMA: dict[str, set[str]] = {
     "root": {
         "schema_version",
+        "run_device",
         "framework",
         "runtime",
         "accelerator",
@@ -233,10 +234,14 @@ def collect_fingerprint(
 
     if isinstance(device, torch.device):
         dev_type = device.type
+        run_device_str = str(device)
     elif device == "auto":
         dev_type = "cuda" if torch.cuda.is_available() else "cpu"
+        run_device_str = dev_type
     else:
-        dev_type = torch.device(device).type
+        resolved_dev = torch.device(device)
+        dev_type = resolved_dev.type
+        run_device_str = str(resolved_dev)
 
     hip_ver = getattr(torch.version, "hip", None)
     cuda_ver = getattr(torch.version, "cuda", None)
@@ -298,7 +303,7 @@ def collect_fingerprint(
 
     nccl_ver, rccl_ver = _nccl_or_rccl_version(is_rocm=is_rocm)
 
-    fill_uninit = False
+    fill_uninit: bool | None = None
     if hasattr(torch.utils, "deterministic") and hasattr(
         torch.utils.deterministic, "fill_uninitialized_memory"
     ):
@@ -312,6 +317,7 @@ def collect_fingerprint(
 
     fp: dict[str, Any] = {
         "schema_version": FINGERPRINT_SCHEMA_VERSION,
+        "run_device": run_device_str,
         "framework": {
             "python_version": platform.python_version(),
             "torch_version": str(torch.__version__),
@@ -391,6 +397,11 @@ def validate_fingerprint_allowlist(fp: Mapping[str, Any]) -> None:
 
     if fp.get("schema_version") != FINGERPRINT_SCHEMA_VERSION:
         raise ValueError(f"Unsupported fingerprint schema_version: {fp.get('schema_version')!r}")
+
+    run_dev = fp.get("run_device")
+    if not isinstance(run_dev, str) or not run_dev.strip():
+        raise ValueError("Fingerprint run_device must be a non-empty string")
+    _validate_value("run_device", run_dev)
 
     for section in ("framework", "runtime", "accelerator", "topology", "cpu", "determinism_switches"):
         sub = fp.get(section)

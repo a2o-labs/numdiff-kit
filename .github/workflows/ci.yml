@@ -13,8 +13,16 @@ permissions:
 
 jobs:
   test-and-smoke:
-    name: CPU Tests & Smoke
+    name: CPU Tests & Smoke (torch ${{ matrix.torch_spec }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - torch_spec: "latest"
+            pip_arg: "torch"
+          - torch_spec: "2.2.0-floor"
+            pip_arg: "torch==2.2.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,13 +30,13 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: "pip"
 
       - name: Install CPU PyTorch and numdiff-kit
         run: |
           python -m pip install --upgrade pip
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install --index-url https://download.pytorch.org/whl/cpu ${{ matrix.pip_arg }}
           pip install -e ".[dev]"
 
       - name: Run unit and counterexample test suite
@@ -79,7 +87,7 @@ jobs:
       - name: Upload smoke report artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cpu-smoke-report
+          name: cpu-smoke-report-${{ matrix.torch_spec }}
           path: |
             smoke_out/fingerprint.json
             smoke_out/cpu_smoke_a.json

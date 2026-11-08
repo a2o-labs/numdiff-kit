@@ -227,6 +227,19 @@ def evaluate_thresholds(
     }
 
 
+def _safe_load_artifact(path: str) -> dict[str, Any]:
+    """Load a `.pt` artifact strictly with `weights_only=True` to reject untrusted pickle payloads."""
+    try:
+        obj = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise ValueError(
+            f"Rejected untrusted or invalid artifact {path!r} under weights_only=True: {exc}"
+        ) from exc
+    if not isinstance(obj, dict):
+        raise ValueError(f"Rejected artifact {path!r}: root object must be a dict")
+    return obj
+
+
 def compare_saved(
     path_a: str,
     path_b: str,
@@ -238,10 +251,23 @@ def compare_saved(
     sweep_ms: Sequence[int] = (1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 512),
 ) -> dict[str, Any]:
     """Compare two saved `.pt` run artifacts and optionally write the comparison JSON."""
-    a = torch.load(path_a, map_location="cpu", weights_only=False)
-    b = torch.load(path_b, map_location="cpu", weights_only=False)
+    a = _safe_load_artifact(path_a)
+    b = _safe_load_artifact(path_b)
     rec_a = a.get("records", a.get("rec", []))
     rec_b = b.get("records", b.get("rec", []))
+
+    a_env = dict(a.get("env", {}))
+    b_env = dict(b.get("env", {}))
+    a_cfg = a.get("config") if isinstance(a.get("config"), dict) else {}
+    b_cfg = b.get("config") if isinstance(b.get("config"), dict) else {}
+    if a_cfg.get("device"):
+        a_env["run_device"] = str(a_cfg["device"])
+    elif not a_env.get("run_device"):
+        a_env["run_device"] = str((a_env.get("accelerator") or {}).get("device_type") or "cpu")
+    if b_cfg.get("device"):
+        b_env["run_device"] = str(b_cfg["device"])
+    elif not b_env.get("run_device"):
+        b_env["run_device"] = str((b_env.get("accelerator") or {}).get("device_type") or "cpu")
 
     logits_stats = diff_stats(a["logits"], b["logits"])
     first_div = first_divergence(
@@ -277,8 +303,8 @@ def compare_saved(
 
     res: dict[str, Any] = {
         "schema_version": "numdiff-kit.compare.v1",
-        "a_env": a.get("env", {}),
-        "b_env": b.get("env", {}),
+        "a_env": a_env,
+        "b_env": b_env,
         **logits_stats,
         "first_divergence": first_div,
         "modules_compared": len(module_diffs),

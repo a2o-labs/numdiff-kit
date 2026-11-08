@@ -6,13 +6,13 @@
 
 ## What It Does (Four Subcommands)
 
-1. **`numdiff-kit fingerprint`** — Records runtime environment metadata strictly by key allowlist: driver version, CUDA or ROCm/HIP runtime, cuDNN or MIOpen, NCCL or RCCL, accelerator architecture (`gfx...` / `sm_...`), topology category, framework version, and deterministic switch states (`torch.are_deterministic_algorithms_enabled()`, `CUBLAS_WORKSPACE_CONFIG`, vLLM batch-invariance flag, SGLang deterministic flag, etc.). Uses `/sys/class/drm` and `/sys/module/amdgpu` sysfs fallbacks on AMD hosts when `rocm-smi` is unavailable. Never emits hostnames, IP addresses, usernames, home paths, serial numbers, device UUIDs, or performance numbers.
+1. **`numdiff-kit fingerprint`** — Records runtime environment metadata strictly by key allowlist: actual execution device (`run_device`), driver version, CUDA or ROCm/HIP runtime, cuDNN or MIOpen, NCCL or RCCL, accelerator architecture (`gfx...` / `sm_...`), topology category, framework version, and deterministic switch states (`torch.are_deterministic_algorithms_enabled()`, `CUBLAS_WORKSPACE_CONFIG`, vLLM batch-invariance flag, SGLang deterministic flag, etc.). Uses `/sys/class/drm` and `/sys/module/amdgpu` sysfs fallbacks on AMD hosts when `rocm-smi` is unavailable. Never emits hostnames, IP addresses, usernames, home paths, serial numbers, device UUIDs, or performance numbers.
 2. **`numdiff-kit run`** — Runs single-variable perturbation experiments against a baseline forward pass and saves `<out>/<tag>.pt` and `<out>/<tag>.json`. Defaults to a seeded random-weight GPT-2-shaped model (`TinyGPT`, no network download required); pass `--hf-model <repo_id>` to run on any public Hugging Face causal LM.
-3. **`numdiff-kit compare`** — Compares two saved `.pt` artifacts (across versions, settings, or machines) layer by layer. Reports 16-hex SHA-256 tensor digests, bitwise equality, `max_abs`, `max_rel`, `max_ulp` (float32 ULP distance), `argmax_flips`, the first diverging leaf module in execution order, and a GEMM row-count sweep (`[M, K] x [K, N]`) at the first diverging linear projection. No thresholds are hardcoded; thresholds are supplied by the caller.
+3. **`numdiff-kit compare`** — Compares two saved `.pt` artifacts (across versions, settings, or machines) layer by layer, loading checkpoints strictly with `torch.load(..., weights_only=True)`. Reports 16-hex SHA-256 tensor digests, bitwise equality, `max_abs`, `max_rel`, `max_ulp` (float32 ULP distance), `argmax_flips`, the first diverging leaf module in execution order, and a GEMM row-count sweep (`[M, K] x [K, N]`) at the first diverging linear projection. No thresholds are hardcoded; thresholds are supplied by the caller.
 4. **`numdiff-kit report`** — Validates and renders a versioned JSON report (`numdiff-kit.report.v1`) and Markdown report from `compare` output, exiting with CI-ready status codes:
    - `0`: within caller-supplied thresholds (or bitwise identical when no threshold flags are passed)
    - `1`: divergence exceeds caller-supplied thresholds
-   - `2`: usage, file, or schema validation error
+   - `2`: usage, file, untrusted artifact, or schema validation error
 
 ---
 
@@ -42,9 +42,9 @@ pip install -e ".[hf]"
 ## 3-Line Quickstart
 
 ```bash
-numdiff-kit run --tag baseline --out out --device cpu --n-layer 2 --d-model 64 --n-head 4 --vocab-size 512
-numdiff-kit compare out/baseline.pt out/baseline.pt --json out/compare.json
-numdiff-kit report out/compare.json --out-json out/report.json --out-md out/report.md
+numdiff-kit run --tag run_a --out out --device cpu --n-layer 2 --d-model 64 --n-head 4 --vocab-size 512
+numdiff-kit run --tag run_b --out out --device cpu --n-layer 2 --d-model 64 --n-head 4 --vocab-size 512
+numdiff-kit compare out/run_a.pt out/run_b.pt --json out/compare.json && numdiff-kit report out/compare.json --out-json out/report.json --out-md out/report.md
 ```
 
 ---
@@ -69,7 +69,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install PyTorch (CPU) and numdiff-kit
         run: |
@@ -108,10 +108,10 @@ jobs:
 
 ### What It Measures
 
-- **Single-variable output drift**: Whether changing a single axis (batch size `1` vs `N` on prefill or 1-token decode shapes, CPU thread count, dtype `float32` vs `bfloat16`, or software/hardware environment across two saved `.pt` runs) alters output logits.
+- **Single-variable output drift**: Whether changing a single axis (batch size `1` vs `N` on prefill or 1-token decode shapes, CPU thread count, dtype `float32` vs `bfloat16`, or software/hardware environment across two saved `.pt` runs) alters output logits. Note that because float32 ULP spacing near zero is very small, values near zero can show a large `max_ulp` distance even when `max_abs` is tiny; always inspect `max_ulp` together with `max_abs`.
 - **First diverging module**: Which leaf module in forward execution order first departs from bitwise equality, along with the `max_abs`, `max_rel`, and float32 `max_ulp` distance at that module.
 - **GEMM row-count equivalence classes**: For `[M, K] x [K, N]` matrix multiplications at the diverging projection shape, which batch/row counts `M` produce bitwise-identical row-0 outputs and where kernel dispatch boundaries occur.
-- **Allowlisted environment metadata**: Software versions, accelerator architecture, topology category, and deterministic switch states (`docs/report-format.md`).
+- **Allowlisted environment metadata**: Actual execution device (`run_device`), software versions, accelerator architecture, topology category, and deterministic switch states (`docs/report-format.md`).
 
 ### What It Does Not Measure
 
