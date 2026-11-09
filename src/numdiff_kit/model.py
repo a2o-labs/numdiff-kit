@@ -100,17 +100,134 @@ def load_model(
 ) -> Any:
     """Load either a seeded TinyGPT (no download) or a public Hugging Face causal LM."""
     if hf_model:
-        from transformers import AutoModelForCausalLM
+        import types
+        import warnings
+        from transformers import AutoConfig, AutoModelForCausalLM
 
-        model = AutoModelForCausalLM.from_pretrained(
-            hf_model,
-            torch_dtype=dtype,
-            attn_implementation="sdpa",
+        cfg = AutoConfig.from_pretrained(hf_model)
+        if hasattr(cfg, "vision_config"):
+            cfg.vision_config = None
+        if hasattr(cfg, "audio_config"):
+            cfg.audio_config = None
+        text_cfg = (
+            cfg.get_text_config()
+            if hasattr(cfg, "get_text_config")
+            else (getattr(cfg, "text_config", None) or cfg)
         )
-        model.forward_logits = lambda idx: model(idx).logits
-        model.vocab_size = int(getattr(model.config, "vocab_size", vocab_size))
-        model.d = int(getattr(model.config, "hidden_size", d_model))
-        return model.to(device).eval()
+        for c_obj in (cfg, text_cfg):
+            if hasattr(c_obj, "use_cache"):
+                c_obj.use_cache = False
+            if hasattr(c_obj, "_attn_implementation"):
+                c_obj._attn_implementation = "sdpa"
+
+        has_ple = bool(getattr(text_cfg, "hidden_size_per_layer_input", 0))
+        load_kwargs: dict[str, Any] = {
+            "config": cfg,
+            "attn_implementation": "sdpa",
+        }
+        if device.type == "cuda" and has_ple:
+            load_kwargs["device_map"] = {"": "cpu"}
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                model = AutoModelForCausalLM.from_pretrained(hf_model, dtype=dtype, **load_kwargs)
+            except TypeError:
+                model = AutoModelForCausalLM.from_pretrained(hf_model, torch_dtype=dtype, **load_kwargs)
+
+        if "device_map" in load_kwargs:
+            try:
+                from accelerate.hooks import remove_hook_from_submodules
+
+                remove_hook_from_submodules(model)
+            except Exception:
+                pass
+            for name, param in model.named_parameters():
+                if "embed_tokens_per_layer" not in name:
+                    param.data = param.data.clone().to(device)
+            for name, buf in model.named_buffers():
+                if "embed_tokens_per_layer" not in name:
+                    buf.data = buf.data.clone().to(device)
+            try:
+                import ctypes
+                import gc
+                import os
+
+                gc.collect()
+                libc = ctypes.CDLL("libc.so.6")
+                libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+                libc.madvise.restype = ctypes.c_int
+                with open("/proc/self/maps", encoding="utf-8") as f_maps:
+                    for map_line in f_maps:
+                        if "huggingface/hub" in map_line or ".safetensors" in map_line:
+                            parts = map_line.strip().split(None, 5)
+                            if len(parts) == 6:
+                                rng, _, _, _, _, sf_path = parts
+                                start_s, end_s = rng.split("-")
+                                start, end = int(start_s, 16), int(end_s, 16)
+                                libc.madvise(ctypes.c_void_p(start), ctypes.c_size_t(end - start), 4)
+                                if os.path.isfile(sf_path) and hasattr(os, "posix_fadvise"):
+                                    fd = os.open(sf_path, os.O_RDONLY)
+                                    try:
+                                        os.posix_fadvise(fd, 0, 0, getattr(os, "POSIX_FADV_DONTNEED", 4))
+                                    finally:
+                                        os.close(fd)
+                if hasattr(libc, "malloc_trim"):
+                    libc.malloc_trim(0)
+            except Exception:
+                pass
+            for name, mod in model.named_modules():
+                if name.endswith("embed_tokens_per_layer") and getattr(mod, "weight", None) is not None:
+                    if mod.weight.device.type == "cpu":
+
+                        def _ple_cpu_forward(self_emb: Any, input_ids: torch.Tensor) -> torch.Tensor:
+                            out = F.embedding(input_ids.to("cpu"), self_emb.weight, self_emb.padding_idx)
+                            out = out.to(device=input_ids.device, dtype=self_emb.weight.dtype)
+                            scale = getattr(self_emb, "embed_scale", 1.0)
+                            if isinstance(scale, torch.Tensor):
+                                scale = scale.to(device=input_ids.device, dtype=self_emb.weight.dtype)
+                            return out * scale
+
+                        mod.forward = types.MethodType(_ple_cpu_forward, mod)
+        else:
+            model = model.to(device)
+
+        if hasattr(model, "config") and hasattr(model.config, "use_cache"):
+            model.config.use_cache = False
+        model.forward_logits = lambda idx: model(input_ids=idx, use_cache=False).logits
+        model.vocab_size = int(getattr(text_cfg, "vocab_size", getattr(model.config, "vocab_size", vocab_size)))
+        model.d = int(getattr(text_cfg, "hidden_size", getattr(model.config, "hidden_size", d_model)))
+        model.ctx_len = int(
+            getattr(
+                text_cfg,
+                "max_position_embeddings",
+                getattr(
+                    model.config,
+                    "max_position_embeddings",
+                    getattr(model.config, "n_positions", ctx_len),
+                ),
+            )
+        )
+        model.n_layer = int(
+            getattr(
+                text_cfg,
+                "num_hidden_layers",
+                getattr(model.config, "num_hidden_layers", getattr(model.config, "n_layer", n_layer)),
+            )
+        )
+        model.h_heads = int(
+            getattr(
+                text_cfg,
+                "num_attention_heads",
+                getattr(model.config, "num_attention_heads", getattr(model.config, "n_head", n_head)),
+            )
+        )
+        model.attn_implementation = str(
+            getattr(text_cfg, "_attn_implementation", None)
+            or getattr(model.config, "_attn_implementation", None)
+            or "sdpa"
+        )
+        return model.eval()
 
     model = TinyGPT(
         n_layer=n_layer,
@@ -121,4 +238,5 @@ def load_model(
         seed=seed,
     ).to(device=device, dtype=dtype).eval()
     model.forward_logits = model.forward
+    model.attn_implementation = "sdpa"
     return model

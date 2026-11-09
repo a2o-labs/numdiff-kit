@@ -16,14 +16,19 @@ performance numbers.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import glob
+import importlib.metadata
 import os
 import platform
 import re
 import subprocess
+import warnings
 from typing import Any, Mapping
 
 import torch
+import torch.nn.functional as F
 
 FINGERPRINT_SCHEMA_VERSION = "numdiff-kit.fingerprint.v1"
 
@@ -49,6 +54,7 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "cuda_runtime",
         "hip_runtime",
         "cudnn_version",
+        "cublas_version",
         "miopen_version",
         "nccl_version",
         "rccl_version",
@@ -80,11 +86,23 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "cudnn_benchmark",
         "cuda_matmul_allow_tf32",
         "cudnn_allow_tf32",
+        "float32_matmul_precision",
+        "preferred_blas_library",
+        "sdpa_backends_available",
         "fp16_reduced_precision_reduction",
         "bf16_reduced_precision_reduction",
         "vllm_batch_invariant",
         "sglang_deterministic",
         "tokenizers_parallelism",
+    },
+}
+
+LEGACY_OPTIONAL_SCHEMA: dict[str, set[str]] = {
+    "runtime": {"cublas_version"},
+    "determinism_switches": {
+        "float32_matmul_precision",
+        "preferred_blas_library",
+        "sdpa_backends_available",
     },
 }
 
@@ -163,15 +181,20 @@ def _probe_amd_sysfs() -> dict[str, Any]:
     marketing_name: str | None = None
     rocminfo_out = _run_cmd(["rocminfo"])
     if rocminfo_out:
+        in_gpu_agent = False
         for line in rocminfo_out.splitlines():
             s = line.strip()
-            if s.startswith("Name:") and "gfx" in s and arch_name is None:
+            if s.startswith("Name:"):
                 candidate = s.split(":", 1)[1].strip()
                 if re.match(r"^gfx[0-9a-zA-Z_]+$", candidate):
-                    arch_name = candidate
-            elif s.startswith("Marketing Name:") and marketing_name is None:
+                    if arch_name is None:
+                        arch_name = candidate
+                    in_gpu_agent = True
+                else:
+                    in_gpu_agent = False
+            elif s.startswith("Marketing Name:") and in_gpu_agent and marketing_name is None:
                 val = s.split(":", 1)[1].strip()
-                if val and "cpu" not in val.lower() and "ryzen" not in val.lower() and "epyc" not in val.lower():
+                if val and not re.match(r"^gfx[0-9a-zA-Z_]+$", val):
                     marketing_name = val
 
     return {
@@ -184,18 +207,162 @@ def _probe_amd_sysfs() -> dict[str, Any]:
     }
 
 
-def _probe_nvidia_driver() -> str | None:
+def _probe_nvidia_info() -> dict[str, Any]:
+    """Read-only NVIDIA discovery via /proc/driver/nvidia/version and nvidia-smi (no UUID/serial)."""
+    driver_ver: str | None = None
     proc_ver = _read_first_line("/proc/driver/nvidia/version")
     if proc_ver:
         m = re.search(r"\b([0-9]{3}\.[0-9]+(?:\.[0-9]+)?)\b", proc_ver)
         if m:
-            return m.group(1)
-    smi_out = _run_cmd(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"])
+            driver_ver = m.group(1)
+
+    marketing_name: str | None = None
+    compute_cap: str | None = None
+    arch_name: str | None = None
+    dev_count = 0
+
+    smi_out = _run_cmd(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version", "--format=csv,noheader"])
     if smi_out:
-        first = smi_out.splitlines()[0].strip()
-        if re.match(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$", first):
-            return first
+        lines = [ln.strip() for ln in smi_out.splitlines() if ln.strip()]
+        dev_count = len(lines)
+        if lines:
+            parts = [p.strip() for p in lines[0].split(",")]
+            if len(parts) >= 1 and parts[0]:
+                marketing_name = parts[0]
+            if len(parts) >= 2 and re.match(r"^[0-9]+\.[0-9]+$", parts[1]):
+                compute_cap = parts[1]
+                arch_name = "sm_" + parts[1].replace(".", "")
+            if len(parts) >= 3 and not driver_ver and re.match(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$", parts[2]):
+                driver_ver = parts[2]
+
+    if not driver_ver:
+        smi_drv = _run_cmd(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"])
+        if smi_drv:
+            first = smi_drv.splitlines()[0].strip()
+            if re.match(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$", first):
+                driver_ver = first
+
+    return {
+        "driver_version": driver_ver,
+        "marketing_name": marketing_name,
+        "compute_capability": compute_cap,
+        "arch_name": arch_name,
+        "device_count": dev_count,
+    }
+
+
+def _probe_cublas_version(is_rocm: bool) -> str | None:
+    """Query cuBLAS library version via cublasGetProperty or package metadata (None on ROCm/CPU)."""
+    if is_rocm:
+        return None
+    for lib_name in ("libcublas.so.13", "libcublas.so.12", "libcublas.so.11", "libcublas.so"):
+        try:
+            lib = ctypes.CDLL(lib_name)
+            get_prop = getattr(lib, "cublasGetProperty", None)
+            if get_prop is not None:
+                major = ctypes.c_int()
+                minor = ctypes.c_int()
+                patch = ctypes.c_int()
+                rc0 = get_prop(0, ctypes.byref(major))
+                rc1 = get_prop(1, ctypes.byref(minor))
+                rc2 = get_prop(2, ctypes.byref(patch))
+                if rc0 == 0 and rc1 == 0 and rc2 == 0:
+                    return f"{major.value}.{minor.value}.{patch.value}"
+        except Exception:
+            continue
+    for dist_name in ("nvidia-cublas-cu13", "nvidia-cublas-cu12", "nvidia-cublas-cu11"):
+        try:
+            ver = importlib.metadata.version(dist_name)
+            if ver:
+                return str(ver)
+        except Exception:
+            continue
     return None
+
+
+@contextlib.contextmanager
+def _single_sdpa_backend_ctx(backend_name: str):
+    """Context manager forcing a single SDPA backend ('math', 'flash', 'efficient', 'cudnn')."""
+    if hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "sdpa_kernel"):
+        sdp_enum = torch.nn.attention.SDPBackend
+        mapping = {
+            "math": getattr(sdp_enum, "MATH", None),
+            "flash": getattr(sdp_enum, "FLASH_ATTENTION", None),
+            "efficient": getattr(sdp_enum, "EFFICIENT_ATTENTION", None),
+            "cudnn": getattr(sdp_enum, "CUDNN_ATTENTION", None),
+        }
+        member = mapping.get(backend_name)
+        if member is None:
+            raise RuntimeError(f"Unsupported SDPA backend: {backend_name}")
+        with torch.nn.attention.sdpa_kernel(member):
+            yield
+        return
+
+    if hasattr(torch.backends.cuda, "sdp_kernel"):
+        if backend_name == "cudnn":
+            raise RuntimeError("cuDNN SDPA backend not supported via legacy sdp_kernel")
+        kwargs = {
+            "enable_math": backend_name == "math",
+            "enable_flash": backend_name == "flash",
+            "enable_mem_efficient": backend_name == "efficient",
+        }
+        with torch.backends.cuda.sdp_kernel(**kwargs):
+            yield
+        return
+
+    raise RuntimeError("No SDPA kernel selector available in this PyTorch build")
+
+
+def probe_sdpa_backends(
+    dev_type: str,
+    dtype: torch.dtype | None = None,
+) -> list[str]:
+    """Return the list of SDPA backends ('math', 'flash', 'efficient', 'cudnn') usable on `dev_type`."""
+    if dev_type != "cuda" or not torch.cuda.is_available() or torch.cuda.device_count() <= 0:
+        return ["math"]
+
+    dtypes_to_try = [dtype] if dtype is not None else [torch.bfloat16, torch.float16, torch.float32]
+    available: list[str] = []
+    for cand in ("math", "flash", "efficient", "cudnn"):
+        ok = False
+        for dt in dtypes_to_try:
+            try:
+                q = torch.zeros((1, 2, 16, 64), device="cuda", dtype=dt)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    with _single_sdpa_backend_ctx(cand):
+                        _ = F.scaled_dot_product_attention(q, q, q, is_causal=True)
+                ok = True
+                break
+            except Exception:
+                continue
+        if ok:
+            available.append(cand)
+    return available if available else ["math"]
+
+
+def _get_preferred_blas_library(is_rocm: bool, env_map: Mapping[str, str]) -> str | None:
+    """Return the normalized preferred BLAS library identifier."""
+    if hasattr(torch.backends.cuda, "preferred_blas_library"):
+        try:
+            cur = torch.backends.cuda.preferred_blas_library()
+            name = getattr(cur, "name", str(cur)).strip().lower()
+            if name.endswith("cublaslt"):
+                return "hipblaslt" if is_rocm else "cublaslt"
+            if name.endswith("cublas"):
+                return "hipblas" if is_rocm else "cublas"
+            if name.endswith("ck"):
+                return "ck"
+            if name.endswith("default"):
+                return "default"
+        except Exception:
+            pass
+    env_pref = _normalize_enum_env(env_map, "TORCH_BLAS_PREFER_CUBLASLT", {"0", "1"})
+    if env_pref == "1":
+        return "hipblaslt" if is_rocm else "cublaslt"
+    if env_pref == "0":
+        return "hipblas" if is_rocm else "cublas"
+    return "default"
 
 
 def _nccl_or_rccl_version(is_rocm: bool) -> tuple[str | None, str | None]:
@@ -253,7 +420,24 @@ def collect_fingerprint(
     else:
         backend = "rocm" if is_rocm else "cuda"
 
-    dev_count = int(torch.cuda.device_count()) if torch.cuda.is_available() else len(amd_info["drm_vendor_device"])
+    nv_info = (
+        _probe_nvidia_info()
+        if (backend == "cuda" and not is_rocm)
+        else {
+            "driver_version": None,
+            "marketing_name": None,
+            "compute_capability": None,
+            "arch_name": None,
+            "device_count": 0,
+        }
+    )
+
+    if torch.cuda.is_available():
+        dev_count = int(torch.cuda.device_count())
+    elif is_rocm or amd_info["drm_vendor_device"]:
+        dev_count = len(amd_info["drm_vendor_device"])
+    else:
+        dev_count = int(nv_info["device_count"] or 0)
 
     arch_name: str | None = None
     marketing_name: str | None = None
@@ -267,12 +451,14 @@ def collect_fingerprint(
         try:
             props = torch.cuda.get_device_properties(0)
             gcn = getattr(props, "gcnArchName", None)
-            if gcn:
+            if gcn and is_rocm:
                 arch_name = str(gcn).split(":")[0]
             cc_major = getattr(props, "major", None)
             cc_minor = getattr(props, "minor", None)
             if cc_major is not None and cc_minor is not None:
                 compute_cap = f"{cc_major}.{cc_minor}"
+                if not arch_name and not is_rocm:
+                    arch_name = f"sm_{cc_major}{cc_minor}"
         except Exception:
             pass
 
@@ -282,12 +468,19 @@ def collect_fingerprint(
         if not marketing_name or (arch_name and marketing_name == arch_name):
             if amd_info["marketing_name"]:
                 marketing_name = amd_info["marketing_name"]
+    elif backend == "cuda":
+        if not arch_name:
+            arch_name = nv_info["arch_name"]
+        if not marketing_name:
+            marketing_name = nv_info["marketing_name"]
+        if not compute_cap:
+            compute_cap = nv_info["compute_capability"]
 
     driver_version: str | None = None
     if is_rocm or amd_info["drm_vendor_device"]:
         driver_version = amd_info["amdgpu_driver_version"] or amd_info["rocm_info_version"]
     elif backend == "cuda":
-        driver_version = _probe_nvidia_driver()
+        driver_version = nv_info["driver_version"]
 
     cudnn_ver: str | None = None
     miopen_ver: str | None = None
@@ -301,6 +494,7 @@ def collect_fingerprint(
     except Exception:
         pass
 
+    cublas_ver = _probe_cublas_version(is_rocm=is_rocm) if backend == "cuda" else None
     nccl_ver, rccl_ver = _nccl_or_rccl_version(is_rocm=is_rocm)
 
     fill_uninit: bool | None = None
@@ -308,6 +502,16 @@ def collect_fingerprint(
         torch.utils.deterministic, "fill_uninitialized_memory"
     ):
         fill_uninit = bool(torch.utils.deterministic.fill_uninitialized_memory)
+
+    f32_matmul_prec: str | None = None
+    if hasattr(torch, "get_float32_matmul_precision"):
+        try:
+            f32_matmul_prec = str(torch.get_float32_matmul_precision())
+        except Exception:
+            f32_matmul_prec = None
+
+    pref_blas = _get_preferred_blas_library(is_rocm=is_rocm, env_map=env_map)
+    sdpa_avail = probe_sdpa_backends(dev_type=dev_type)
 
     sglang_val = _normalize_enum_env(env_map, "SGLANG_DETERMINISTIC", {"0", "1", "true", "false"}, case_fold=True)
     if sglang_val == "unset":
@@ -329,6 +533,7 @@ def collect_fingerprint(
             "cuda_runtime": str(cuda_ver) if cuda_ver else None,
             "hip_runtime": str(hip_ver) if hip_ver else amd_info["rocm_info_version"],
             "cudnn_version": cudnn_ver,
+            "cublas_version": cublas_ver,
             "miopen_version": miopen_ver,
             "nccl_version": nccl_ver,
             "rccl_version": rccl_ver,
@@ -362,6 +567,9 @@ def collect_fingerprint(
             "cudnn_benchmark": bool(getattr(torch.backends.cudnn, "benchmark", False)),
             "cuda_matmul_allow_tf32": bool(getattr(torch.backends.cuda.matmul, "allow_tf32", False)),
             "cudnn_allow_tf32": bool(getattr(torch.backends.cudnn, "allow_tf32", False)),
+            "float32_matmul_precision": f32_matmul_prec,
+            "preferred_blas_library": pref_blas,
+            "sdpa_backends_available": sdpa_avail,
             "fp16_reduced_precision_reduction": bool(
                 getattr(torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", True)
             ),
@@ -378,11 +586,14 @@ def collect_fingerprint(
         },
     }
 
-    validate_fingerprint_allowlist(fp)
+    validate_fingerprint_allowlist(fp, require_all_current_keys=True)
     return fp
 
 
-def validate_fingerprint_allowlist(fp: Mapping[str, Any]) -> None:
+def validate_fingerprint_allowlist(
+    fp: Mapping[str, Any],
+    require_all_current_keys: bool = False,
+) -> None:
     """Validate that a fingerprint dictionary contains only allowlisted keys and safe values."""
     if not isinstance(fp, Mapping):
         raise ValueError("Fingerprint root must be a mapping")
@@ -409,7 +620,12 @@ def validate_fingerprint_allowlist(fp: Mapping[str, Any]) -> None:
             raise ValueError(f"Section {section!r} must be a mapping")
         sub_keys = set(sub.keys())
         unknown_sub = sub_keys - ALLOWED_SCHEMA[section]
-        missing_sub = ALLOWED_SCHEMA[section] - sub_keys
+        required_for_section = (
+            ALLOWED_SCHEMA[section]
+            if require_all_current_keys
+            else (ALLOWED_SCHEMA[section] - LEGACY_OPTIONAL_SCHEMA.get(section, set()))
+        )
+        missing_sub = required_for_section - sub_keys
         if unknown_sub:
             raise ValueError(f"Unallowlisted keys in {section!r}: {sorted(unknown_sub)}")
         if missing_sub:

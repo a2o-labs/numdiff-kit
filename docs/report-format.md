@@ -24,13 +24,14 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
   - `cuda_runtime`: CUDA runtime version or `null`.
   - `hip_runtime`: HIP/ROCm runtime version or `null`.
   - `cudnn_version`: cuDNN version or `null`.
+  - `cublas_version`: cuBLAS library version (read via `cublasGetProperty` or package metadata on CUDA hosts) or `null`.
   - `miopen_version`: MIOpen version or `null`.
   - `nccl_version`: NCCL version or `null`.
   - `rccl_version`: RCCL version or `null`.
 - **`accelerator`**:
   - `device_type`: `"cuda"`, `"rocm"`, or `"cpu"`.
   - `device_count`: Number of visible accelerators.
-  - `arch_name`: Architecture identifier (e.g., `gfx1101`, `sm_90`) or `null`.
+  - `arch_name`: Architecture identifier (e.g., `gfx1101`, `sm_75`, `sm_80`, `sm_89`, `sm_90`) or `null`.
   - `marketing_name`: Device model name or `null`.
   - `compute_capability`: Compute capability string or `null`.
   - `drm_vendor_device`: List of PCI vendor/device ID pairs read from `/sys/class/drm/card*/device` on AMD hosts.
@@ -51,11 +52,16 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
   - `cudnn_benchmark`: Boolean.
   - `cuda_matmul_allow_tf32`: Boolean.
   - `cudnn_allow_tf32`: Boolean.
+  - `float32_matmul_precision`: String (`"highest"`, `"high"`, `"medium"`) from `torch.get_float32_matmul_precision()`, or `null`.
+  - `preferred_blas_library`: Normalized BLAS backend string (`"default"`, `"cublas"`, `"cublaslt"`, `"hipblas"`, `"hipblaslt"`, `"ck"`) from `torch.backends.cuda.preferred_blas_library()` / `TORCH_BLAS_PREFER_CUBLASLT`.
+  - `sdpa_backends_available`: List of scaled dot-product attention backend names (`"math"`, `"flash"`, `"efficient"`, `"cudnn"`) available on `run_device`.
   - `fp16_reduced_precision_reduction`: Boolean.
   - `bf16_reduced_precision_reduction`: Boolean.
   - `vllm_batch_invariant`: Normalized enum (`"0"`, `"1"`, `"true"`, `"false"`, `"unset"`, or `"custom_set"`).
   - `sglang_deterministic`: Normalized enum (`"0"`, `"1"`, `"true"`, `"false"`, `"unset"`, or `"custom_set"`).
   - `tokenizers_parallelism`: Normalized enum (`"0"`, `"1"`, `"true"`, `"false"`, `"unset"`, or `"custom_set"`).
+
+> **Backward Compatibility**: Because only allowlisted keys were added in `v0.2.0` without changing the structural nesting of `numdiff-kit.fingerprint.v1`, `numdiff-kit.run.v1`, or `numdiff-kit.report.v1`, artifacts saved by `v0.1.0` continue to validate and render cleanly under `numdiff-kit compare` and `numdiff-kit report`.
 
 ### What Is Never Emitted
 
@@ -63,7 +69,31 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
 
 ---
 
-## 2. Comparison Report (`numdiff-kit.report.v1`)
+## 2. Single-Setting Perturbation Run (`numdiff-kit.run.v1`)
+
+Produced by `numdiff-kit run --tag <tag> --out <dir>` as `<dir>/<tag>.json` alongside `<dir>/<tag>.pt`. Because `v0.2.0` only adds optional `config` fields (`repeat`, `sdpa_backend`, `seqlens`, `compile`, `max_gpu_mem_fraction`, `inter_step_sleep_ms`) and new experiment keys under `experiments` without altering the structural layout of `numdiff-kit.run.v1` or the `.pt` checkpoint dictionary, `v0.1.0` and `v0.2.0` artifacts remain backward-compatible under `numdiff-kit compare` and `numdiff-kit report`.
+
+### Experiment Keys (`experiments`)
+
+Each applicable probe records `bitwise_equal`, 16-hex SHA-256 digests (`sha256_16_a`, `sha256_16_b`), `elements_differing_pct`, `max_abs`, `max_rel`, `max_ulp` (float32 ULP distance), `argmax_flips`, `positions`, and `first_divergence` (including leaf module name and optional GEMM `row_sweep`). Probes that do not apply to the active device or dtype emit `{"status": "not_applicable", "reason": "<explanation>"}`:
+
+- **`E0_repeat`** and **`E0_repeat_N`**: Same-setting back-to-back repeatability (`--repeat N`, default `20`), reporting `n_runs`, `n_bitwise_identical_to_run0`, `n_unique_logit_sha16`, `unique_logit_sha16s`, `worst_max_abs`, `worst_max_rel`, `worst_max_ulp`, `total_argmax_flips`, and `first_diverging_modules`.
+- **`E1_batch1_vs_batch<B>`**: Prefill batch-size invariance (`[1, L]` vs row 0 of `[B, L]`).
+- **`E1b_decode_shape_batch1_vs_batch<B>`**: Single-token decode projection shape (`[1, 1]` vs row 0 of `[B, 1]`).
+- **`E2_threads1_vs_<T>`**: CPU intra-op thread count invariance (`status: "not_applicable"` on GPU).
+- **`E3_fp32_vs_bf16`**: `float32` vs `bfloat16` reference scale (`status: "not_applicable"` when baseline dtype is not `float32`).
+- **`E4_greedy_alone_vs_batch`**: Greedy multi-step token generation alone vs padded batch (`steps`, `first_token_divergence`).
+- **`E5_sdpa_<base>_vs_<alt>`**: Scaled dot-product attention backend comparison across available kernels (`math`, `flash`, `efficient`, `cudnn`).
+- **`E6_tf32_off_vs_on`**: TensorFloat-32 matmul/cuDNN toggle on `cuda` + `float32` (`status: "not_applicable"` on `bfloat16`/`float16` or when TF32 is unsupported).
+- **`E7_deterministic_on_vs_off`**: `torch.use_deterministic_algorithms(False)` vs `True` (with `warn_only=True` in an isolated pre-CUDA-init subprocess and `warn_only_ops` capture).
+- **`E9_blas_backend_<a>_vs_<b>`**: GPU BLAS library switching (`cublas` vs `cublaslt` on CUDA; `hipblaslt` vs `hipblas` on ROCm).
+- **`E10_reduced_precision_reduction_off_vs_on`**: Reduced-precision FP16/BF16 GEMM reduction accumulator toggle (`allow_fp16_reduced_precision_reduction` / `allow_bf16_reduced_precision_reduction`).
+- **`E11_seqlen_invariance_L<L>_vs_L<L2>`**: Prefix causal invariance comparing the first `min(L, L2)` positions across prompt lengths `--seqlens`.
+- **`E13_eager_vs_compile`**: Eager execution vs `torch.compile(..., mode="default")` when `--compile` is passed.
+
+---
+
+## 3. Comparison Report (`numdiff-kit.report.v1`)
 
 Produced by `numdiff-kit report <compare.json>` and validated against `src/numdiff_kit/schema/report.v1.schema.json`.
 
@@ -87,7 +117,7 @@ In IEEE-754 floating-point arithmetic, the spacing of one ULP (Unit in the Last 
 
 ---
 
-## 3. Exit Codes for CI
+## 4. Exit Codes for CI
 
 `numdiff-kit report` returns deterministic process exit codes suitable for CI steps:
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 from typing import Any, Sequence
@@ -22,7 +23,9 @@ def ord32(t: torch.Tensor) -> torch.Tensor:
 def tensor_sha16(t: torch.Tensor) -> str:
     """Compute a 16-hex SHA-256 digest of a tensor's contiguous float32 representation."""
     arr = t.detach().float().cpu().contiguous()
-    raw = bytes(arr.untyped_storage())
+    st = arr.untyped_storage()
+    nbytes = int(st.nbytes())
+    raw = ctypes.string_at(st.data_ptr(), nbytes) if nbytes > 0 else b""
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -74,7 +77,8 @@ def capture(model: nn.Module, idx: torch.Tensor) -> tuple[torch.Tensor, list[dic
                 def _hook(_m: nn.Module, _inp: Any, out: Any) -> None:
                     tensor = out[0] if isinstance(out, tuple) else out
                     if isinstance(tensor, torch.Tensor) and tensor.dim() >= 1:
-                        row0 = tensor[0].detach().float().cpu().clone()
+                        t0 = tensor[0].detach()
+                        row0 = t0.clone().float().contiguous() if t0.device.type == "cpu" else t0.cpu().float().contiguous()
                         records.append(
                             {
                                 "module": mod_name,
@@ -92,7 +96,9 @@ def capture(model: nn.Module, idx: torch.Tensor) -> tuple[torch.Tensor, list[dic
         logits = forward_fn(idx)
     for h in hooks:
         h.remove()
-    return logits[0].detach().float().cpu().clone(), records
+    l0 = logits[0].detach()
+    out_logits = l0.clone().float().contiguous() if l0.device.type == "cpu" else l0.cpu().float().contiguous()
+    return out_logits, records
 
 
 def micro_gemm(
@@ -110,6 +116,7 @@ def micro_gemm(
     one = x[:1] @ w
     big = (x @ w)[:1]
     stats = diff_stats(one, big)
+    del x, w, one, big
     return {
         "shape": f"[1,{k}]x[{k},{n}] vs row 0 of [{m_big},{k}]x[{k},{n}]",
         **stats,
@@ -130,6 +137,7 @@ def row_sweep(
     x = torch.randn(max_m, k, generator=gen).to(device=dev, dtype=dtype)
     w = torch.randn(k, n, generator=gen).to(device=dev, dtype=dtype)
     outs = {int(m): (x[:m] @ w)[0].detach().float().cpu() for m in ms}
+    del x, w
 
     classes: list[list[int]] = []
     for m in ms:
@@ -191,8 +199,16 @@ def first_divergence(
                 "max_ulp": stats["max_ulp"],
                 "elements_differing_pct": stats["elements_differing_pct"],
             }
-            if attach_row_sweep and kn_a and len(kn_a) == 2:
-                out["row_sweep"] = row_sweep(device, dtype, int(kn_a[0]), int(kn_a[1]), ms=sweep_ms)
+            if (
+                attach_row_sweep
+                and kn_a
+                and len(kn_a) == 2
+                and int(kn_a[0]) * int(kn_a[1]) <= 64 * 1024 * 1024
+            ):
+                try:
+                    out["row_sweep"] = row_sweep(device, dtype, int(kn_a[0]), int(kn_a[1]), ms=sweep_ms)
+                except RuntimeError:
+                    pass
             return out
     return None
 

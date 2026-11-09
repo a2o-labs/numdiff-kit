@@ -47,6 +47,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--n-head", type=int, default=12, help="Attention head count for seeded TinyGPT.")
     p_run.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB, help="Vocabulary size for seeded TinyGPT.")
     p_run.add_argument("--ctx-len", type=int, default=DEFAULT_CTX, help="Context length for seeded TinyGPT.")
+    p_run.add_argument("--repeat", type=int, default=1, help="Repeat count N for E0_repeat_N (default: 1).")
+    p_run.add_argument(
+        "--sdpa-backend",
+        default="auto",
+        choices=["auto", "math", "flash", "efficient", "cudnn"],
+        help="Baseline SDPA backend (default: `auto`).",
+    )
+    p_run.add_argument(
+        "--seqlens",
+        default=None,
+        help="Comma-separated target sequence lengths for E11 (default: `seq+1,seq+64,2*seq`).",
+    )
+    p_run.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable optional E13_eager_vs_compile probe.",
+    )
+    p_run.add_argument(
+        "--max-gpu-mem-fraction",
+        type=float,
+        default=None,
+        help="Optional per-process GPU memory fraction cap in [0.05, 1.0] (e.g. 0.60).",
+    )
+    p_run.add_argument(
+        "--inter-step-sleep-ms",
+        type=float,
+        default=0.0,
+        help="Sleep milliseconds after torch.cuda.synchronize() between forward steps and probe axes (default: 0).",
+    )
 
     # 3. compare
     p_cmp = sub.add_parser("compare", help="Compare two saved `.pt` artifacts layer by layer.")
@@ -92,6 +121,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.cmd == "run":
+            parsed_seqlens = None
+            if args.seqlens:
+                parsed_seqlens = [int(x.strip()) for x in str(args.seqlens).split(",") if x.strip()]
             res = run_suite(
                 tag=args.tag,
                 out_dir=args.out,
@@ -107,6 +139,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 n_head=args.n_head,
                 vocab_size=args.vocab_size,
                 ctx_len=args.ctx_len,
+                repeat=args.repeat,
+                sdpa_backend=args.sdpa_backend,
+                seqlens=parsed_seqlens,
+                compile_model=bool(args.compile),
+                max_gpu_mem_fraction=args.max_gpu_mem_fraction,
+                inter_step_sleep_ms=float(args.inter_step_sleep_ms),
             )
             print(json.dumps(res, indent=2))
             return 0
