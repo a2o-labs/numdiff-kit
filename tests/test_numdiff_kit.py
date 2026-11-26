@@ -199,6 +199,269 @@ class TestFingerprintAllowlistAndCounterexamples(unittest.TestCase):
         validate_fingerprint_allowlist(fp, require_all_current_keys=True)
 
 
+class TestAMDDevCloudROCmContainerSupport(unittest.TestCase):
+    """Offline CPU unit tests for AMD Developer Cloud / gfx942 / headless ROCm container support."""
+
+    def test_rocminfo_normalizes_gfx942_feature_suffixes(self) -> None:
+        from numdiff_kit import fingerprint as fp_mod
+
+        fake_rocminfo = (
+            "Agent 1\n"
+            "  Name:                    AMD EPYC 9654 96-Core Processor\n"
+            "  Marketing Name:          AMD EPYC 9654 96-Core Processor\n"
+            "Agent 2\n"
+            "  Name:                    gfx942:sramecc+:xnack-\n"
+            "  Marketing Name:          AMD Instinct MI300X VF\n"
+        )
+        with (
+            mock.patch.object(fp_mod.glob, "glob", return_value=[]),
+            mock.patch.object(fp_mod, "_read_first_line", return_value=None),
+            mock.patch.object(fp_mod.os.path, "isdir", return_value=False),
+            mock.patch.object(
+                fp_mod,
+                "_run_cmd",
+                side_effect=lambda args, timeout=3.0: fake_rocminfo if args == ["rocminfo"] else "",
+            ),
+        ):
+            info = fp_mod._probe_amd_sysfs()
+        self.assertEqual(info["arch_name"], "gfx942")
+        self.assertEqual(info["marketing_name"], "AMD Instinct MI300X VF")
+        self.assertEqual(info["device_count"], 1)
+
+    def test_rocm_version_rocm_file_fallback(self) -> None:
+        from numdiff_kit import fingerprint as fp_mod
+
+        def fake_read(path: str) -> str | None:
+            if path == "/opt/rocm/.info/version-rocm":
+                return "10.2.0-123"
+            return None
+
+        with (
+            mock.patch.object(fp_mod.glob, "glob", return_value=[]),
+            mock.patch.object(fp_mod, "_read_first_line", side_effect=fake_read),
+            mock.patch.object(fp_mod.os.path, "isdir", return_value=False),
+            mock.patch.object(fp_mod, "_run_cmd", return_value=""),
+        ):
+            info = fp_mod._probe_amd_sysfs()
+        self.assertEqual(info["rocm_info_version"], "10.2.0-123")
+
+    def test_amd_smi_fallback_and_negative_leak_controls(self) -> None:
+        from numdiff_kit import fingerprint as fp_mod
+
+        planted_uuid = "12345678-9abc-def0-1234-56789abcdef0"
+        planted_bdf = "0000:c1:00.0"
+        planted_serial = "0xDEADBEEFCAFE1234"
+        planted_path = "/" + "ho" + "me/secret_acct/rocm"
+
+        fake_static = json.dumps(
+            [
+                {
+                    "gpu": 0,
+                    "bus": {"bdf": planted_bdf},
+                    "asic": {
+                        "market_name": "AMD Instinct MI300X VF",
+                        "target_graphics_version": "gfx942:sramecc+:xnack-",
+                        "uuid": planted_uuid,
+                        "serial": planted_serial,
+                    },
+                    "driver": {"version": "6.12.12"},
+                    "board": {"host_path": planted_path},
+                }
+            ]
+        )
+        fake_ver_txt = "AMDSMI Tool: 26.1.0 | AMDGPU version: 6.12.12 | ROCm version: 10.2.0"
+
+        def fake_cmd(args: list[str], timeout: float = 3.0) -> str:
+            if args == ["rocminfo"]:
+                return ""
+            if args == ["amd-smi", "static", "--json"]:
+                return fake_static
+            if args == ["amd-smi", "version", "--json"]:
+                return ""
+            if args == ["amd-smi", "version"]:
+                return fake_ver_txt
+            return ""
+
+        with (
+            mock.patch.object(fp_mod.glob, "glob", return_value=[]),
+            mock.patch.object(fp_mod, "_read_first_line", return_value=None),
+            mock.patch.object(fp_mod.os.path, "isdir", return_value=False),
+            mock.patch.object(fp_mod, "_run_cmd", side_effect=fake_cmd),
+            mock.patch.object(torch.version, "hip", "7.17.26434", create=True),
+            mock.patch.object(torch.version, "cuda", None, create=True),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            fp = collect_fingerprint(device="cpu", env={})
+
+        validate_fingerprint_allowlist(fp, require_all_current_keys=True)
+        serialized = json.dumps(fp)
+        for forbidden in (planted_uuid, planted_bdf, planted_serial, planted_path):
+            self.assertNotIn(forbidden, serialized)
+        self.assertEqual(fp["runtime"]["backend"], "rocm")
+        self.assertEqual(fp["runtime"]["driver_version"], "6.12.12")
+        self.assertEqual(fp["accelerator"]["arch_name"], "gfx942")
+        self.assertEqual(fp["accelerator"]["marketing_name"], "AMD Instinct MI300X VF")
+        self.assertEqual(fp["accelerator"]["device_count"], 1)
+
+        # Negative control: poisoned marketing_name carrying UUID / BDF / path must be dropped,
+        # and validator must reject BDF / UUID directly if injected.
+        poisoned_static = json.dumps(
+            [
+                {
+                    "asic": {
+                        "market_name": f"MI300X {planted_bdf} {planted_uuid} {planted_path}",
+                        "target_graphics_version": "gfx942:sramecc+:xnack-",
+                    },
+                    "driver": {"version": f"{planted_path}/6.12"},
+                }
+            ]
+        )
+        with mock.patch.object(
+            fp_mod,
+            "_run_cmd",
+            side_effect=lambda args, timeout=3.0: poisoned_static
+            if args == ["amd-smi", "static", "--json"]
+            else "",
+        ):
+            smi = fp_mod._probe_amd_smi()
+        self.assertEqual(smi["arch_name"], "gfx942")
+        self.assertIsNone(smi["marketing_name"])
+        self.assertIsNone(smi["driver_version"])
+
+        bad_bdf = copy.deepcopy(fp)
+        bad_bdf["accelerator"]["marketing_name"] = f"AMD GPU {planted_bdf}"
+        with self.assertRaises(ValueError):
+            validate_fingerprint_allowlist(bad_bdf)
+
+        bad_uuid = copy.deepcopy(fp)
+        bad_uuid["accelerator"]["marketing_name"] = planted_uuid
+        with self.assertRaises(ValueError):
+            validate_fingerprint_allowlist(bad_uuid)
+
+    def test_preferred_blas_library_recognizes_hipblaslt_env(self) -> None:
+        from numdiff_kit.fingerprint import _get_preferred_blas_library
+
+        default_enum = mock.MagicMock()
+        default_enum.name = "Default"
+        with mock.patch.object(
+            torch.backends.cuda, "preferred_blas_library", return_value=default_enum, create=True
+        ):
+            self.assertEqual(
+                _get_preferred_blas_library(is_rocm=True, env_map={"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
+                "hipblaslt",
+            )
+            self.assertEqual(
+                _get_preferred_blas_library(is_rocm=True, env_map={"TORCH_BLAS_PREFER_HIPBLASLT": "0"}),
+                "hipblas",
+            )
+            self.assertEqual(
+                _get_preferred_blas_library(is_rocm=True, env_map={"TORCH_BLAS_PREFER_CUBLASLT": "1"}),
+                "hipblaslt",
+            )
+            self.assertEqual(
+                _get_preferred_blas_library(is_rocm=False, env_map={"TORCH_BLAS_PREFER_HIPBLASLT": "1"}),
+                "default",
+            )
+            self.assertEqual(
+                _get_preferred_blas_library(is_rocm=False, env_map={"TORCH_BLAS_PREFER_CUBLASLT": "1"}),
+                "cublaslt",
+            )
+
+    def test_headless_container_without_sys_class_drm_and_renderd_fallback(self) -> None:
+        from numdiff_kit import fingerprint as fp_mod
+
+        fake_props = mock.MagicMock()
+        fake_props.gcnArchName = "gfx942:sramecc+:xnack-"
+        fake_props.major = 9
+        fake_props.minor = 4
+
+        # Case 1: /sys/class/drm completely absent inside headless ROCm container
+        with (
+            mock.patch.object(fp_mod.glob, "glob", return_value=[]),
+            mock.patch.object(fp_mod, "_read_first_line", return_value=None),
+            mock.patch.object(fp_mod.os.path, "isdir", return_value=False),
+            mock.patch.object(fp_mod, "_run_cmd", return_value=""),
+            mock.patch.object(torch.version, "hip", "7.17.26434", create=True),
+            mock.patch.object(torch.version, "cuda", None, create=True),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "device_count", return_value=1),
+            mock.patch.object(torch.cuda, "get_device_name", return_value="AMD Instinct MI300X VF"),
+            mock.patch.object(torch.cuda, "get_device_properties", return_value=fake_props),
+            mock.patch.object(fp_mod, "probe_sdpa_backends", return_value=["math", "flash", "efficient"]),
+        ):
+            fp_nodrm = collect_fingerprint(device="cuda", env={"TORCH_BLAS_PREFER_HIPBLASLT": "1"})
+
+        validate_fingerprint_allowlist(fp_nodrm, require_all_current_keys=True)
+        self.assertEqual(fp_nodrm["runtime"]["backend"], "rocm")
+        self.assertEqual(fp_nodrm["accelerator"]["device_type"], "rocm")
+        self.assertEqual(fp_nodrm["accelerator"]["arch_name"], "gfx942")
+        self.assertEqual(fp_nodrm["accelerator"]["drm_vendor_device"], [])
+        self.assertFalse(fp_nodrm["accelerator"]["sysfs_telemetry_available"])
+        self.assertEqual(fp_nodrm["determinism_switches"]["preferred_blas_library"], "hipblaslt")
+
+        # Case 2: only /sys/class/drm/renderD128/device is exposed (no card*)
+        def fake_glob(pat: str) -> list[str]:
+            if pat == "/sys/class/drm/renderD*/device":
+                return ["/sys/class/drm/renderD128/device"]
+            return []
+
+        def fake_read_render(path: str) -> str | None:
+            if path.endswith("/vendor"):
+                return "0x1002"
+            if path.endswith("/device"):
+                return "0x74b5"
+            return None
+
+        with (
+            mock.patch.object(fp_mod.glob, "glob", side_effect=fake_glob),
+            mock.patch.object(fp_mod, "_read_first_line", side_effect=fake_read_render),
+            mock.patch.object(fp_mod.os.path, "isfile", return_value=False),
+            mock.patch.object(fp_mod.os.path, "isdir", return_value=False),
+            mock.patch.object(fp_mod, "_run_cmd", return_value=""),
+        ):
+            info_render = fp_mod._probe_amd_sysfs()
+        self.assertEqual(info_render["drm_vendor_device"], ["0x1002:0x74b5"])
+        self.assertFalse(info_render["sysfs_telemetry_available"])
+
+    def test_amd_devcloud_smoke_script_syntax_and_no_rocm_guard(self) -> None:
+        import subprocess
+        from pathlib import Path
+
+        script = Path(__file__).resolve().parents[1] / "scripts" / "amd_devcloud_smoke.sh"
+        self.assertTrue(script.is_file(), f"Missing script: {script}")
+
+        syn = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(syn.returncode, 0, f"bash -n failed: {syn.stderr}")
+
+        # Negative control: stub python with torch.version.hip = None must exit non-zero clearly
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            stub_bin = Path(tmp_dir) / "fake_cpu_python.sh"
+            stub_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                "exec python3 -c '\n"
+                "import sys, types\n"
+                "t = types.SimpleNamespace(__version__=\"2.15.0+cpu\", version=types.SimpleNamespace(hip=None), "
+                "cuda=types.SimpleNamespace(is_available=lambda: False))\n"
+                "sys.modules[\"torch\"] = t\n"
+                "exec(sys.stdin.read())\n"
+                "'\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub_bin, 0o755)
+            out_dir = Path(tmp_dir) / "out"
+            env = {**os.environ, "PYTHON_BIN": str(stub_bin)}
+            proc = subprocess.run(
+                ["bash", str(script), str(out_dir)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("requires a ROCm-enabled PyTorch build", proc.stderr)
+            self.assertIn("--no-deps", proc.stderr)
+            self.assertFalse(out_dir.exists())
+
+
 class TestNewProbeAxesUnitCPU(unittest.TestCase):
     """Unit tests for all new v0.2.0 probe axes (`E0_repeat_N`, `E5`, `E6`, `E7`, `E9`, `E10`, `E11`, `E13`)."""
 

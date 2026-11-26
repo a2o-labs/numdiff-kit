@@ -20,7 +20,7 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
   - `torch_git_version`: PyTorch build git commit hash.
 - **`runtime`**:
   - `backend`: PyTorch build/runtime backend (`"cuda"`, `"rocm"`, or `"cpu"`).
-  - `driver_version`: Kernel module or driver version string (uses `/sys/module/amdgpu` sysfs fallback on AMD hosts when `rocm-smi` is unavailable).
+  - `driver_version`: Kernel module or driver version string (uses `/sys/module/amdgpu`, `/opt/rocm/.info/version{,-rocm}`, and read-only `amd-smi` fallbacks on AMD hosts when `rocm-smi` is unavailable).
   - `cuda_runtime`: CUDA runtime version or `null`.
   - `hip_runtime`: HIP/ROCm runtime version or `null`.
   - `cudnn_version`: cuDNN version or `null`.
@@ -53,7 +53,7 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
   - `cuda_matmul_allow_tf32`: Boolean.
   - `cudnn_allow_tf32`: Boolean.
   - `float32_matmul_precision`: String (`"highest"`, `"high"`, `"medium"`) from `torch.get_float32_matmul_precision()`, or `null`.
-  - `preferred_blas_library`: Normalized BLAS backend string (`"default"`, `"cublas"`, `"cublaslt"`, `"hipblas"`, `"hipblaslt"`, `"ck"`) from `torch.backends.cuda.preferred_blas_library()` / `TORCH_BLAS_PREFER_CUBLASLT`.
+  - `preferred_blas_library`: Normalized BLAS backend string (`"default"`, `"cublas"`, `"cublaslt"`, `"hipblas"`, `"hipblaslt"`, `"ck"`) from `torch.backends.cuda.preferred_blas_library()` / `TORCH_BLAS_PREFER_HIPBLASLT` / `TORCH_BLAS_PREFER_CUBLASLT`.
   - `sdpa_backends_available`: List of scaled dot-product attention backend names (`"math"`, `"flash"`, `"efficient"`, `"cudnn"`) available on `run_device`.
   - `fp16_reduced_precision_reduction`: Boolean.
   - `bf16_reduced_precision_reduction`: Boolean.

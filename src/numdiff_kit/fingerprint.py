@@ -20,6 +20,7 @@ import contextlib
 import ctypes
 import glob
 import importlib.metadata
+import json
 import os
 import platform
 import re
@@ -108,15 +109,191 @@ LEGACY_OPTIONAL_SCHEMA: dict[str, set[str]] = {
 
 _FORBIDDEN_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     # IPv4 (4-part dotted decimal; version strings are stored in dedicated version fields,
-    # so we check IPv4/IPv6/paths/UUIDs/emails on all string values)
+    # so we check IPv4/IPv6/paths/UUIDs/BDFs/emails on all string values)
     re.compile(r"/" + r"ho" + r"me/[A-Za-z0-9._-]+"),
     re.compile(r"/" + r"Us" + r"ers/[A-Za-z0-9._-]+"),
     re.compile(r"/" + r"ro" + r"ot/[A-Za-z0-9._-]+"),
     re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
     re.compile(r"\bGPU-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-"),
     re.compile(r"\bGPU-[0-9A-Fa-f]{16}\b"),
+    re.compile(
+        r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b"
+    ),
+    re.compile(r"\b[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]\b"),
     re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?![0-9A-Fa-f:])"),
 )
+
+_ROCM_ARCH_BASE_RE = re.compile(r"^(gfx[0-9a-zA-Z_]+)(?::[A-Za-z0-9_+:=-]+)?$")
+_VERSION_TOKEN_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z._-]+)?$")
+_IPV4_VALUE_RE = re.compile(
+    r"(?<![\d.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\d.])"
+)
+_SERIAL_HEX_RE = re.compile(r"\b(?:0x)?[0-9A-Fa-f]{12,}\b")
+
+
+def _normalize_rocm_arch_name(raw: Any) -> str | None:
+    """Normalize a ROCm ISA target such as 'gfx942:sramecc+:xnack-' to 'gfx942'."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    m = _ROCM_ARCH_BASE_RE.match(cleaned)
+    return m.group(1) if m else None
+
+
+def _sanitize_version_token(raw: Any) -> str | None:
+    """Return a clean version string only when it matches a strict version-token shape."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not _VERSION_TOKEN_RE.match(cleaned):
+        return None
+    for rx in _FORBIDDEN_VALUE_PATTERNS:
+        if rx.search(cleaned):
+            return None
+    return cleaned
+
+
+def _sanitize_amd_marketing_name(raw: Any) -> str | None:
+    """Accept a human-readable AMD product name only if free of paths, UUIDs, BDFs, IPs, and serials."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.strip().split())
+    if not cleaned or len(cleaned) > 120:
+        return None
+    if _normalize_rocm_arch_name(cleaned) is not None:
+        return None
+    if cleaned.lower() in {"n/a", "na", "none", "unknown", "null"}:
+        return None
+    if "/" in cleaned or "\\" in cleaned:
+        return None
+    for rx in _FORBIDDEN_VALUE_PATTERNS:
+        if rx.search(cleaned):
+            return None
+    if _IPV4_VALUE_RE.search(cleaned) or _SERIAL_HEX_RE.search(cleaned):
+        return None
+    return cleaned
+
+
+def _probe_amd_smi() -> dict[str, Any]:
+    """Read-only amd-smi fallback returning strictly allowlisted arch, marketing name, and versions."""
+    arch_name: str | None = None
+    marketing_name: str | None = None
+    driver_version: str | None = None
+    rocm_version: str | None = None
+    device_count = 0
+
+    static_out = _run_cmd(["amd-smi", "static", "--json"])
+    if static_out:
+        try:
+            payload = json.loads(static_out)
+        except (ValueError, TypeError):
+            payload = None
+
+        gpu_entries: list[Mapping[str, Any]] = []
+        if isinstance(payload, list):
+            gpu_entries = [item for item in payload if isinstance(item, Mapping)]
+        elif isinstance(payload, Mapping):
+            gpu_data = payload.get("gpu_data")
+            if isinstance(gpu_data, list):
+                gpu_entries = [item for item in gpu_data if isinstance(item, Mapping)]
+            else:
+                gpu_entries = [payload]
+
+        device_count = len(gpu_entries)
+        for entry in gpu_entries:
+            asic = entry.get("asic") if isinstance(entry.get("asic"), Mapping) else {}
+            driver = entry.get("driver") if isinstance(entry.get("driver"), Mapping) else {}
+
+            if arch_name is None:
+                for cand in (
+                    asic.get("target_graphics_version"),
+                    asic.get("gfx_version"),
+                    entry.get("target_graphics_version"),
+                    entry.get("gfx_version"),
+                ):
+                    norm = _normalize_rocm_arch_name(cand)
+                    if norm:
+                        arch_name = norm
+                        break
+
+            if marketing_name is None:
+                for cand in (
+                    asic.get("market_name"),
+                    asic.get("marketing_name"),
+                    entry.get("market_name"),
+                    entry.get("marketing_name"),
+                ):
+                    safe_name = _sanitize_amd_marketing_name(cand)
+                    if safe_name:
+                        marketing_name = safe_name
+                        break
+
+            if driver_version is None:
+                for cand in (
+                    driver.get("version"),
+                    entry.get("driver_version"),
+                ):
+                    safe_drv = _sanitize_version_token(cand)
+                    if safe_drv:
+                        driver_version = safe_drv
+                        break
+
+    if driver_version is None or rocm_version is None:
+        ver_json_out = _run_cmd(["amd-smi", "version", "--json"])
+        if ver_json_out:
+            try:
+                ver_payload = json.loads(ver_json_out)
+            except (ValueError, TypeError):
+                ver_payload = None
+            records: list[Mapping[str, Any]] = []
+            if isinstance(ver_payload, list):
+                records = [r for r in ver_payload if isinstance(r, Mapping)]
+            elif isinstance(ver_payload, Mapping):
+                records = [ver_payload]
+            for rec in records:
+                if driver_version is None:
+                    for key in ("amdgpu_version", "driver_version"):
+                        safe_drv = _sanitize_version_token(rec.get(key))
+                        if safe_drv:
+                            driver_version = safe_drv
+                            break
+                if rocm_version is None:
+                    for key in ("rocm_version", "rocm"):
+                        safe_rocm = _sanitize_version_token(rec.get(key))
+                        if safe_rocm:
+                            rocm_version = safe_rocm
+                            break
+
+    if driver_version is None or rocm_version is None:
+        ver_txt = _run_cmd(["amd-smi", "version"])
+        if ver_txt:
+            for line in ver_txt.splitlines():
+                if driver_version is None:
+                    m_drv = re.search(
+                        r"AMDGPU\s+version:\s*([0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z._-]+)?)",
+                        line,
+                        flags=re.IGNORECASE,
+                    )
+                    if m_drv:
+                        driver_version = _sanitize_version_token(m_drv.group(1))
+                if rocm_version is None:
+                    m_rocm = re.search(
+                        r"ROCm\s+version:\s*([0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z._-]+)?)",
+                        line,
+                        flags=re.IGNORECASE,
+                    )
+                    if m_rocm:
+                        rocm_version = _sanitize_version_token(m_rocm.group(1))
+
+    return {
+        "arch_name": arch_name,
+        "marketing_name": marketing_name,
+        "driver_version": driver_version,
+        "rocm_version": rocm_version,
+        "device_count": device_count,
+    }
 
 
 def _read_first_line(path: str) -> str | None:
@@ -157,28 +334,36 @@ def _normalize_enum_env(
 
 
 def _probe_amd_sysfs() -> dict[str, Any]:
-    """Read-only AMD GPU discovery via sysfs, /opt/rocm, and rocminfo."""
+    """Read-only AMD GPU discovery via sysfs, /opt/rocm, rocminfo, and amd-smi fallback."""
     drm_ids: list[str] = []
     sysfs_telemetry = False
-    for dev_dir in sorted(glob.glob("/sys/class/drm/card*/device")):
-        vendor = _read_first_line(os.path.join(dev_dir, "vendor"))
-        device = _read_first_line(os.path.join(dev_dir, "device"))
-        if vendor and device and vendor.lower() == "0x1002":
-            drm_ids.append(f"{vendor.lower()}:{device.lower()}")
-            if os.path.isfile(os.path.join(dev_dir, "gpu_busy_percent")) and os.path.isfile(
-                os.path.join(dev_dir, "mem_info_vram_used")
-            ):
-                sysfs_telemetry = True
+    drm_patterns = ("/sys/class/drm/card*/device", "/sys/class/drm/renderD*/device")
+    for pat in drm_patterns:
+        for dev_dir in sorted(glob.glob(pat)):
+            vendor = _read_first_line(os.path.join(dev_dir, "vendor"))
+            device = _read_first_line(os.path.join(dev_dir, "device"))
+            if vendor and device and vendor.lower() == "0x1002":
+                pair = f"{vendor.lower()}:{device.lower()}"
+                drm_ids.append(pair)
+                if os.path.isfile(os.path.join(dev_dir, "gpu_busy_percent")) and os.path.isfile(
+                    os.path.join(dev_dir, "mem_info_vram_used")
+                ):
+                    sysfs_telemetry = True
+        if drm_ids:
+            break
 
     amdgpu_ver = _read_first_line("/sys/module/amdgpu/version")
     if not amdgpu_ver and os.path.isdir("/sys/module/amdgpu"):
         km = re.match(r"^([0-9]+\.[0-9]+(?:\.[0-9]+)?)", platform.release())
         if km:
             amdgpu_ver = f"in-tree-{km.group(1)}"
-    rocm_ver = _read_first_line("/opt/rocm/.info/version")
+    rocm_ver = _read_first_line("/opt/rocm/.info/version") or _read_first_line(
+        "/opt/rocm/.info/version-rocm"
+    )
 
     arch_name: str | None = None
     marketing_name: str | None = None
+    gpu_agent_count = 0
     rocminfo_out = _run_cmd(["rocminfo"])
     if rocminfo_out:
         in_gpu_agent = False
@@ -186,16 +371,32 @@ def _probe_amd_sysfs() -> dict[str, Any]:
             s = line.strip()
             if s.startswith("Name:"):
                 candidate = s.split(":", 1)[1].strip()
-                if re.match(r"^gfx[0-9a-zA-Z_]+$", candidate):
+                norm_arch = _normalize_rocm_arch_name(candidate)
+                if norm_arch is not None:
+                    gpu_agent_count += 1
                     if arch_name is None:
-                        arch_name = candidate
+                        arch_name = norm_arch
                     in_gpu_agent = True
                 else:
                     in_gpu_agent = False
             elif s.startswith("Marketing Name:") and in_gpu_agent and marketing_name is None:
-                val = s.split(":", 1)[1].strip()
-                if val and not re.match(r"^gfx[0-9a-zA-Z_]+$", val):
+                val = _sanitize_amd_marketing_name(s.split(":", 1)[1].strip())
+                if val is not None:
                     marketing_name = val
+
+    # Read-only amd-smi fallback strictly for missing allowlisted fields (no UUID/BDF/serial).
+    if arch_name is None or marketing_name is None or amdgpu_ver is None or rocm_ver is None:
+        smi = _probe_amd_smi()
+        if arch_name is None and smi["arch_name"]:
+            arch_name = smi["arch_name"]
+        if marketing_name is None and smi["marketing_name"]:
+            marketing_name = smi["marketing_name"]
+        if amdgpu_ver is None and smi["driver_version"]:
+            amdgpu_ver = smi["driver_version"]
+        if rocm_ver is None and smi["rocm_version"]:
+            rocm_ver = smi["rocm_version"]
+        if gpu_agent_count == 0 and smi["device_count"]:
+            gpu_agent_count = int(smi["device_count"])
 
     return {
         "drm_vendor_device": drm_ids,
@@ -204,6 +405,7 @@ def _probe_amd_sysfs() -> dict[str, Any]:
         "rocm_info_version": rocm_ver,
         "arch_name": arch_name,
         "marketing_name": marketing_name,
+        "device_count": max(len(drm_ids), gpu_agent_count),
     }
 
 
@@ -343,10 +545,25 @@ def probe_sdpa_backends(
 
 def _get_preferred_blas_library(is_rocm: bool, env_map: Mapping[str, str]) -> str | None:
     """Return the normalized preferred BLAS library identifier."""
+    if is_rocm:
+        hip_pref = _normalize_enum_env(env_map, "TORCH_BLAS_PREFER_HIPBLASLT", {"0", "1"})
+        if hip_pref == "1":
+            return "hipblaslt"
+        if hip_pref == "0":
+            return "hipblas"
+    env_pref = _normalize_enum_env(env_map, "TORCH_BLAS_PREFER_CUBLASLT", {"0", "1"})
+    if env_pref == "1":
+        return "hipblaslt" if is_rocm else "cublaslt"
+    if env_pref == "0":
+        return "hipblas" if is_rocm else "cublas"
     if hasattr(torch.backends.cuda, "preferred_blas_library"):
         try:
             cur = torch.backends.cuda.preferred_blas_library()
             name = getattr(cur, "name", str(cur)).strip().lower()
+            if name.endswith("hipblaslt"):
+                return "hipblaslt"
+            if name.endswith("hipblas"):
+                return "hipblas"
             if name.endswith("cublaslt"):
                 return "hipblaslt" if is_rocm else "cublaslt"
             if name.endswith("cublas"):
@@ -357,11 +574,6 @@ def _get_preferred_blas_library(is_rocm: bool, env_map: Mapping[str, str]) -> st
                 return "default"
         except Exception:
             pass
-    env_pref = _normalize_enum_env(env_map, "TORCH_BLAS_PREFER_CUBLASLT", {"0", "1"})
-    if env_pref == "1":
-        return "hipblaslt" if is_rocm else "cublaslt"
-    if env_pref == "0":
-        return "hipblas" if is_rocm else "cublas"
     return "default"
 
 
@@ -382,9 +594,13 @@ def _infer_topology_category(backend: str, device_count: int) -> str:
     if device_count == 1:
         return "single_accelerator"
     if backend == "rocm":
-        for xgmi_dir in glob.glob("/sys/class/drm/card*/device/xgmi_physical_id"):
-            if _read_first_line(xgmi_dir) is not None:
-                return "multi_accelerator_xgmi"
+        for pat in (
+            "/sys/class/drm/card*/device/xgmi_physical_id",
+            "/sys/class/drm/renderD*/device/xgmi_physical_id",
+        ):
+            for xgmi_dir in glob.glob(pat):
+                if _read_first_line(xgmi_dir) is not None:
+                    return "multi_accelerator_xgmi"
         return "multi_accelerator_pcie"
     smi_topo = _run_cmd(["nvidia-smi", "topo", "-m"])
     if "NV" in smi_topo:
@@ -413,10 +629,14 @@ def collect_fingerprint(
     hip_ver = getattr(torch.version, "hip", None)
     cuda_ver = getattr(torch.version, "cuda", None)
     amd_info = _probe_amd_sysfs()
-    is_rocm = bool(hip_ver) or (dev_type == "cuda" and bool(amd_info["drm_vendor_device"]) and not cuda_ver)
+    is_rocm = bool(hip_ver) or (
+        dev_type == "cuda"
+        and (bool(amd_info["drm_vendor_device"]) or bool(amd_info["arch_name"]))
+        and not cuda_ver
+    )
 
     if dev_type == "cpu":
-        backend = "rocm" if (hip_ver and amd_info["drm_vendor_device"]) else ("cuda" if cuda_ver else "cpu")
+        backend = "rocm" if hip_ver else ("cuda" if cuda_ver else "cpu")
     else:
         backend = "rocm" if is_rocm else "cuda"
 
@@ -435,7 +655,7 @@ def collect_fingerprint(
     if torch.cuda.is_available():
         dev_count = int(torch.cuda.device_count())
     elif is_rocm or amd_info["drm_vendor_device"]:
-        dev_count = len(amd_info["drm_vendor_device"])
+        dev_count = int(amd_info.get("device_count") or len(amd_info["drm_vendor_device"]))
     else:
         dev_count = int(nv_info["device_count"] or 0)
 
@@ -452,7 +672,7 @@ def collect_fingerprint(
             props = torch.cuda.get_device_properties(0)
             gcn = getattr(props, "gcnArchName", None)
             if gcn and is_rocm:
-                arch_name = str(gcn).split(":")[0]
+                arch_name = _normalize_rocm_arch_name(str(gcn)) or str(gcn).split(":")[0]
             cc_major = getattr(props, "major", None)
             cc_minor = getattr(props, "minor", None)
             if cc_major is not None and cc_minor is not None:

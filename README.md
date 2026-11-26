@@ -37,6 +37,8 @@ To use `--hf-model` with Hugging Face Hub models:
 pip install -e ".[hf]"
 ```
 
+On AMD Developer Cloud MI300X (`gfx942`) or prebuilt ROCm PyTorch containers, install with `--no-deps` so PyPI CUDA wheels do not overwrite the preinstalled ROCm PyTorch build; see [`docs/amd-devcloud.md`](docs/amd-devcloud.md) and [`scripts/amd_devcloud_smoke.sh`](scripts/amd_devcloud_smoke.sh).
+
 ---
 
 ## 3-Line Quickstart
@@ -260,6 +262,7 @@ The tables below are generated directly from single-GPU `numdiff-kit run` artifa
 ## Documentation & License
 
 - Report and fingerprint schema specification: [`docs/report-format.md`](docs/report-format.md)
+- AMD Developer Cloud (`gfx942` / MI300X / ROCm container) guide: [`docs/amd-devcloud.md`](docs/amd-devcloud.md)
 - Security policy: [`SECURITY.md`](SECURITY.md)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - License: Apache License 2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE))
