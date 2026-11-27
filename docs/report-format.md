@@ -13,31 +13,36 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
 `collect_fingerprint` enforces a closed schema (`ALLOWED_SCHEMA`). Only the following sections and keys are permitted:
 
 - **`schema_version`**: `"numdiff-kit.fingerprint.v1"`
-- **`run_device`**: Target execution device string (e.g., `"cpu"`, `"cuda"`, `"cuda:0"`), recording the actual device on which tensors are evaluated rather than the host's installed build backend.
+- **`run_device`**: Target execution device string (e.g., `"cpu"`, `"cuda"`, `"cuda:0"`, `"xla:0"`), recording the actual device on which tensors are evaluated rather than the host's installed build backend.
 - **`framework`**:
   - `python_version`: Python interpreter version string.
   - `torch_version`: PyTorch package version string.
   - `torch_git_version`: PyTorch build git commit hash.
+  - `torch_xla_version`: PyTorch/XLA version string or `null`.
+  - `jax_version`: JAX package version metadata string (if installed) or `null`.
 - **`runtime`**:
-  - `backend`: PyTorch build/runtime backend (`"cuda"`, `"rocm"`, or `"cpu"`).
+  - `backend`: PyTorch build/runtime backend (`"cuda"`, `"rocm"`, `"xla"`, or `"cpu"`).
   - `driver_version`: Kernel module or driver version string (uses `/sys/module/amdgpu`, `/opt/rocm/.info/version{,-rocm}`, and read-only `amd-smi` fallbacks on AMD hosts when `rocm-smi` is unavailable).
   - `cuda_runtime`: CUDA runtime version or `null`.
   - `hip_runtime`: HIP/ROCm runtime version or `null`.
+  - `xla_runtime`: Normalized XLA/PJRT runtime identifier (e.g., `"pjrt:tpu"`) or `null`.
+  - `libtpu_version`: `libtpu` package version string or `null`.
   - `cudnn_version`: cuDNN version or `null`.
   - `cublas_version`: cuBLAS library version (read via `cublasGetProperty` or package metadata on CUDA hosts) or `null`.
   - `miopen_version`: MIOpen version or `null`.
   - `nccl_version`: NCCL version or `null`.
   - `rccl_version`: RCCL version or `null`.
 - **`accelerator`**:
-  - `device_type`: `"cuda"`, `"rocm"`, or `"cpu"`.
+  - `device_type`: `"cuda"`, `"rocm"`, `"tpu"`, `"xla"`, or `"cpu"`.
   - `device_count`: Number of visible accelerators.
-  - `arch_name`: Architecture identifier (e.g., `gfx1101`, `sm_75`, `sm_80`, `sm_89`, `sm_90`) or `null`.
+  - `arch_name`: Architecture identifier (e.g., `gfx1101`, `gfx942`, `sm_75`, `sm_80`, `sm_89`, `sm_90`, `tpu_v5e`) or `null`.
   - `marketing_name`: Device model name or `null`.
   - `compute_capability`: Compute capability string or `null`.
+  - `tpu_device_kind`: Normalized TPU device kind (e.g., `"TPU v5e"`) or `null`.
   - `drm_vendor_device`: List of PCI vendor/device ID pairs read from `/sys/class/drm/card*/device` on AMD hosts.
   - `sysfs_telemetry_available`: Boolean indicating whether sysfs telemetry nodes are readable.
 - **`topology`**:
-  - `category`: One of `"cpu_only"`, `"single_accelerator"`, `"multi_accelerator_pcie"`, `"multi_accelerator_nvlink"`, `"multi_accelerator_xgmi"`.
+  - `category`: One of `"cpu_only"`, `"single_accelerator"`, `"multi_accelerator_pcie"`, `"multi_accelerator_nvlink"`, `"multi_accelerator_xgmi"`, `"multi_accelerator_ici"`.
 - **`cpu`**:
   - `arch`: CPU instruction set architecture (e.g., `x86_64`, `aarch64`).
   - `logical_cpus`: Logical CPU count.
@@ -60,12 +65,18 @@ Produced by `numdiff-kit fingerprint` and embedded inside every `run` and `compa
   - `vllm_batch_invariant`: Normalized enum (`"0"`, `"1"`, `"true"`, `"false"`, `"unset"`, or `"custom_set"`).
   - `sglang_deterministic`: Normalized enum (`"0"`, `"1"`, `"true"`, `"false"`, `"unset"`, or `"custom_set"`).
   - `tokenizers_parallelism`: Normalized enum (`"0"`, `"1"`, `"true"`, `"false"`, `"unset"`, or `"custom_set"`).
+  - `xla_matmul_precision`: Active TPU/XLA float32 matmul precision (`"default"`, `"high"`, `"highest"`) or `null`.
+  - `xla_use_bf16`: Normalized enum (`"0"`, `"1"`, `"unset"`, or `"custom_set"`) for `XLA_USE_BF16`.
+  - `xla_downcast_bf16`: Normalized enum (`"0"`, `"1"`, `"unset"`, or `"custom_set"`) for `XLA_DOWNCAST_BF16`.
+  - `xla_ir_debug`: Normalized enum (`"0"`, `"1"`, `"unset"`, or `"custom_set"`) for `XLA_IR_DEBUG`.
+  - `xla_hlo_debug`: Normalized enum (`"0"`, `"1"`, `"unset"`, or `"custom_set"`) for `XLA_HLO_DEBUG`.
+  - `xla_tpu_spmd_enabled`: Normalized enum (`"0"`, `"1"`, `"true"`, `"false"`, `"unset"`, or `"custom_set"`) for `XLA_USE_SPMD`.
 
-> **Backward Compatibility**: Because only allowlisted keys were added in `v0.2.0` without changing the structural nesting of `numdiff-kit.fingerprint.v1`, `numdiff-kit.run.v1`, or `numdiff-kit.report.v1`, artifacts saved by `v0.1.0` continue to validate and render cleanly under `numdiff-kit compare` and `numdiff-kit report`.
+> **Backward Compatibility**: Because only allowlisted keys were added without changing the structural nesting of `numdiff-kit.fingerprint.v1`, `numdiff-kit.run.v1`, or `numdiff-kit.report.v1`, artifacts saved by `v0.1.0` and `v0.2.0` continue to validate and render cleanly under `numdiff-kit compare` and `numdiff-kit report`.
 
 ### What Is Never Emitted
 
-`fingerprint` never reads or outputs hostnames, IPv4/IPv6 addresses, usernames, home directory paths, device serial numbers, GPU UUIDs, machine IDs, account names, or measured runtime performance numbers. Environment-variable switches are normalized to fixed enum literals so arbitrary environment strings cannot pass through.
+`fingerprint` never reads or outputs hostnames, IPv4/IPv6 addresses, usernames, home directory paths, device serial numbers, GPU UUIDs, machine IDs, account names, Colab runtime proxy URLs or tokens, runtime IDs, or measured runtime performance numbers. Environment-variable switches are normalized to fixed enum literals so arbitrary environment strings cannot pass through.
 
 ---
 
@@ -84,7 +95,8 @@ Each applicable probe records `bitwise_equal`, 16-hex SHA-256 digests (`sha256_1
 - **`E3_fp32_vs_bf16`**: `float32` vs `bfloat16` reference scale (`status: "not_applicable"` when baseline dtype is not `float32`).
 - **`E4_greedy_alone_vs_batch`**: Greedy multi-step token generation alone vs padded batch (`steps`, `first_token_divergence`).
 - **`E5_sdpa_<base>_vs_<alt>`**: Scaled dot-product attention backend comparison across available kernels (`math`, `flash`, `efficient`, `cudnn`).
-- **`E6_tf32_off_vs_on`**: TensorFloat-32 matmul/cuDNN toggle on `cuda` + `float32` (`status: "not_applicable"` on `bfloat16`/`float16` or when TF32 is unsupported).
+- **`E6_tf32_off_vs_on`**: TensorFloat-32 matmul/cuDNN toggle on `cuda` + `float32` (`status: "not_applicable"` on `bfloat16`/`float16`, TPU/XLA, or when TF32 is unsupported).
+- **`E6_tpu_matmul_precision_<base>_vs_<alt>`**: Cloud TPU / PyTorch/XLA float32 MXU matmul precision tier comparison (`"default"` vs `"high"` and `"highest"` on `tpu`/`xla` + `float32`; `status: "not_applicable"` on non-`float32` TPU runs).
 - **`E7_deterministic_on_vs_off`**: `torch.use_deterministic_algorithms(False)` vs `True` (with `warn_only=True` in an isolated pre-CUDA-init subprocess and `warn_only_ops` capture).
 - **`E9_blas_backend_<a>_vs_<b>`**: GPU BLAS library switching (`cublas` vs `cublaslt` on CUDA; `hipblaslt` vs `hipblas` on ROCm).
 - **`E10_reduced_precision_reduction_off_vs_on`**: Reduced-precision FP16/BF16 GEMM reduction accumulator toggle (`allow_fp16_reduced_precision_reduction` / `allow_bf16_reduced_precision_reduction`).

@@ -1039,5 +1039,300 @@ class TestReadmeNumbersScript(unittest.TestCase):
             self.assertEqual(bad_report["mismatched_cells"], 1)
 
 
+class TestMultiDeviceTPUSupport(unittest.TestCase):
+    """Offline CPU unit tests for PyTorch/XLA TPU fingerprinting, schema allowlist, and perturbation axes."""
+
+    def test_tpu_device_kind_normalization_and_leak_rejection(self) -> None:
+        from numdiff_kit.tpu import normalize_tpu_device_kind
+
+        self.assertEqual(
+            normalize_tpu_device_kind("TPU v5 lite"),
+            ("TPU v5e", "tpu_v5e", "Google Cloud TPU v5e"),
+        )
+        self.assertEqual(
+            normalize_tpu_device_kind("v5litepod-1"),
+            ("TPU v5e-1", "tpu_v5e", "Google Cloud TPU v5e"),
+        )
+        self.assertEqual(
+            normalize_tpu_device_kind("v6e-1"),
+            ("TPU v6e-1", "tpu_v6e", "Google Cloud TPU v6e"),
+        )
+        # Reject URLs, tokens, runtime IDs, paths, and arbitrary strings
+        planted_ip = ".".join(("10", "0", "0", "1")) + ":8470"
+        planted_tok = "Bearer " + "ya" + "29.fake-token"
+        for bad in (
+            "https://foo-colab.googleusercontent.com",
+            "runtimes/tpu-secret-1234",
+            planted_tok,
+            planted_ip,
+            "/dev/accel0",
+            "arbitrary_hostname.internal",
+        ):
+            self.assertEqual(normalize_tpu_device_kind(bad), (None, None, None))
+
+    def test_tpu_fingerprint_schema_allowlist_and_secret_counterexamples(self) -> None:
+        from unittest import mock
+
+        from numdiff_kit.fingerprint import _infer_topology_category, validate_fingerprint_allowlist
+
+        fake_tpu_info = {
+            "torch_xla_version": "2.6.0",
+            "jax_version": "0.5.0",
+            "libtpu_version": "0.0.12",
+            "xla_runtime": "pjrt:tpu",
+            "pjrt_device": "tpu",
+            "tpu_device_kind": "TPU v5e-1",
+            "arch_name": "tpu_v5e",
+            "marketing_name": "Google Cloud TPU v5e",
+            "device_count": 1,
+            "xla_matmul_precision": "default",
+        }
+        planted_oauth = "Bearer " + "ya" + "29.secret_token_value"
+        fake_env = {
+            "PJRT_DEVICE": "TPU",
+            "XLA_USE_BF16": "0",
+            "XLA_DOWNCAST_BF16": "1",
+            "XLA_IR_DEBUG": "0",
+            "XLA_HLO_DEBUG": "0",
+            "XLA_USE_SPMD": "false",
+            "COLAB_TPU_ADDR": "https://secret-proxy.googleusercontent.com",
+            "COLAB_RUNTIME_TOKEN": planted_oauth,
+            "HOSTNAME": "colab-tpu-worker-secret",
+        }
+        fake_dev = mock.MagicMock(spec=torch.device)
+        fake_dev.type = "xla"
+        fake_dev.__str__.return_value = "xla:0"
+
+        with (
+            mock.patch("numdiff_kit.fingerprint.resolve_device", return_value=fake_dev),
+            mock.patch("numdiff_kit.fingerprint.probe_tpu_info", return_value=fake_tpu_info),
+        ):
+            fp = collect_fingerprint(device="tpu", env=fake_env)
+
+        validate_fingerprint_allowlist(fp, require_all_current_keys=True)
+        self.assertEqual(fp["run_device"], "xla:0")
+        self.assertEqual(fp["framework"]["torch_xla_version"], "2.6.0")
+        self.assertEqual(fp["framework"]["jax_version"], "0.5.0")
+        self.assertEqual(fp["runtime"]["backend"], "xla")
+        self.assertEqual(fp["runtime"]["xla_runtime"], "pjrt:tpu")
+        self.assertEqual(fp["runtime"]["libtpu_version"], "0.0.12")
+        self.assertEqual(fp["accelerator"]["device_type"], "tpu")
+        self.assertEqual(fp["accelerator"]["device_count"], 1)
+        self.assertEqual(fp["accelerator"]["arch_name"], "tpu_v5e")
+        self.assertEqual(fp["accelerator"]["marketing_name"], "Google Cloud TPU v5e")
+        self.assertEqual(fp["accelerator"]["tpu_device_kind"], "TPU v5e-1")
+        self.assertEqual(fp["topology"]["category"], "single_accelerator")
+        self.assertEqual(fp["determinism_switches"]["xla_matmul_precision"], "default")
+        self.assertEqual(fp["determinism_switches"]["xla_use_bf16"], "0")
+        self.assertEqual(fp["determinism_switches"]["xla_downcast_bf16"], "1")
+        self.assertEqual(fp["determinism_switches"]["xla_tpu_spmd_enabled"], "false")
+
+        raw = json.dumps(fp)
+        for secret in ("googleusercontent.com", "ya29.secret", "colab-tpu-worker-secret"):
+            self.assertNotIn(secret, raw)
+
+        # Negative counterexamples: planted Colab URLs, tokens, or runtime IDs must fail allowlist validation
+        for bad_val in (
+            "https://tpu-proxy.colab.googleusercontent.com/api",
+            "runtimes/abc-123-def",
+            "Bearer " + "ya" + "29.planted-oauth-token",
+            "X-Colab-Runtime-Proxy-Token=secret",
+        ):
+            bad_fp = copy.deepcopy(fp)
+            bad_fp["accelerator"]["marketing_name"] = bad_val
+            with self.assertRaises(ValueError):
+                validate_fingerprint_allowlist(bad_fp, require_all_current_keys=True)
+
+        # Backward compatibility: legacy v0.2 fingerprint lacking TPU optional keys still validates
+        legacy_fp = copy.deepcopy(fp)
+        for sec, keys in (
+            ("framework", ("torch_xla_version", "jax_version")),
+            ("runtime", ("xla_runtime", "libtpu_version")),
+            ("accelerator", ("tpu_device_kind",)),
+            (
+                "determinism_switches",
+                (
+                    "xla_matmul_precision",
+                    "xla_use_bf16",
+                    "xla_downcast_bf16",
+                    "xla_ir_debug",
+                    "xla_hlo_debug",
+                    "xla_tpu_spmd_enabled",
+                ),
+            ),
+        ):
+            for k in keys:
+                legacy_fp[sec].pop(k, None)
+        validate_fingerprint_allowlist(legacy_fp, require_all_current_keys=False)
+
+        # Topology ICI check for multi-chip TPU
+        self.assertEqual(_infer_topology_category("xla", 1), "single_accelerator")
+        self.assertEqual(_infer_topology_category("xla", 4), "multi_accelerator_ici")
+
+    def test_tpu_resolve_device_unavailable_and_auto(self) -> None:
+        from unittest import mock
+
+        from numdiff_kit.tpu import resolve_device
+
+        with mock.patch("numdiff_kit.tpu._import_torch_xla", return_value=None):
+            with self.assertRaises(RuntimeError):
+                resolve_device("tpu")
+            with self.assertRaises(RuntimeError):
+                resolve_device("xla:0")
+
+        fake_xla = torch.device("cpu")
+        with (
+            mock.patch("torch.cuda.is_available", return_value=False),
+            mock.patch("numdiff_kit.tpu.is_tpu_available", return_value=True),
+            mock.patch("numdiff_kit.tpu.get_xla_device", return_value=fake_xla),
+        ):
+            self.assertEqual(resolve_device("auto"), fake_xla)
+            self.assertEqual(resolve_device("tpu"), fake_xla)
+
+    def test_tpu_run_suite_stub_precision_axes_and_single_process(self) -> None:
+        from unittest import mock
+
+        from numdiff_kit.fingerprint import validate_fingerprint_allowlist
+
+        prec_state = {"current": "default", "history": []}
+
+        def _fake_get_prec() -> str:
+            return str(prec_state["current"])
+
+        def _fake_set_prec(val: str) -> bool:
+            prec_state["current"] = val
+            prec_state["history"].append(val)
+            return True
+
+        fake_tpu_info = {
+            "torch_xla_version": "2.6.0",
+            "jax_version": None,
+            "libtpu_version": "0.0.12",
+            "xla_runtime": "pjrt:tpu",
+            "pjrt_device": "tpu",
+            "tpu_device_kind": "TPU v5e-1",
+            "arch_name": "tpu_v5e",
+            "marketing_name": "Google Cloud TPU v5e",
+            "device_count": 1,
+            "xla_matmul_precision": "default",
+        }
+        sync_calls = {"n": 0}
+
+        def _fake_sync(_dev=None) -> None:
+            sync_calls["n"] += 1
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with (
+                mock.patch("numdiff_kit.runner.resolve_device", return_value=torch.device("cpu")),
+                mock.patch("numdiff_kit.compare.resolve_device", return_value=torch.device("cpu")),
+                mock.patch("numdiff_kit.fingerprint.resolve_device", return_value=torch.device("cpu")),
+                mock.patch("numdiff_kit.runner.is_xla_device", return_value=True),
+                mock.patch("numdiff_kit.compare.is_xla_device", return_value=True),
+                mock.patch("numdiff_kit.fingerprint.is_xla_device", return_value=True),
+                mock.patch("numdiff_kit.runner.sync_xla", side_effect=_fake_sync),
+                mock.patch("numdiff_kit.compare.sync_xla", side_effect=_fake_sync),
+                mock.patch("numdiff_kit.runner.get_xla_matmul_precision", side_effect=_fake_get_prec),
+                mock.patch("numdiff_kit.runner.set_xla_matmul_precision", side_effect=_fake_set_prec),
+                mock.patch("numdiff_kit.fingerprint.probe_tpu_info", return_value=fake_tpu_info),
+                mock.patch("numdiff_kit.runner._run_subprocess_capture") as sub_mock,
+            ):
+                res_fp32 = run_suite(
+                    tag="tpu_stub_fp32",
+                    out_dir=tmp_dir,
+                    device_str="tpu",
+                    dtype_str="float32",
+                    n_layer=1,
+                    d_model=32,
+                    n_head=2,
+                    vocab_size=64,
+                    ctx_len=32,
+                    batch=2,
+                    seq=8,
+                    gen_steps=2,
+                    repeat=2,
+                    seqlens=(9, 16),
+                    sweep_ms=(1, 2),
+                )
+                res_bf16 = run_suite(
+                    tag="tpu_stub_bf16",
+                    out_dir=tmp_dir,
+                    device_str="tpu",
+                    dtype_str="bfloat16",
+                    n_layer=1,
+                    d_model=32,
+                    n_head=2,
+                    vocab_size=64,
+                    ctx_len=32,
+                    batch=2,
+                    seq=8,
+                    gen_steps=2,
+                    repeat=2,
+                    seqlens=(9, 16),
+                    sweep_ms=(1, 2),
+                )
+
+            # Single-process TPU invariant: subprocess worker must NEVER be invoked
+            sub_mock.assert_not_called()
+            self.assertGreater(sync_calls["n"], 0)
+            self.assertEqual(prec_state["current"], "default")
+            self.assertIn("high", prec_state["history"])
+            self.assertIn("highest", prec_state["history"])
+
+            validate_fingerprint_allowlist(res_fp32["env"], require_all_current_keys=True)
+            exps32 = res_fp32["experiments"]
+            self.assertIn("E6_tpu_matmul_precision_default_vs_high", exps32)
+            self.assertIn("E6_tpu_matmul_precision_default_vs_highest", exps32)
+            self.assertEqual(exps32["E6_tf32_off_vs_on"]["status"], "not_applicable")
+            self.assertEqual(exps32["E7_deterministic_on_vs_off"]["status"], "not_applicable")
+            self.assertEqual(exps32["E9_blas_backend"]["status"], "not_applicable")
+            self.assertEqual(exps32["E10_reduced_precision_reduction_off_vs_on"]["status"], "not_applicable")
+            self.assertIn("bitwise_equal", exps32["E0_repeat_N"])
+            self.assertIn("bitwise_equal", exps32["E3_fp32_vs_bf16"])
+            self.assertIn("bitwise_equal", exps32["E11_seqlen_invariance_L8_vs_L9"])
+
+            exps16 = res_bf16["experiments"]
+            self.assertEqual(exps16["E6_tpu_matmul_precision"]["status"], "not_applicable")
+
+            # Verify compare + report work directly on saved TPU artifacts
+            cmp_json = os.path.join(tmp_dir, "cmp.json")
+            rc_cmp = cli_main([
+                "compare",
+                os.path.join(tmp_dir, "tpu_stub_fp32.pt"),
+                os.path.join(tmp_dir, "tpu_stub_fp32.pt"),
+                "--json",
+                cmp_json,
+                "--no-row-sweep",
+            ])
+            self.assertEqual(rc_cmp, 0)
+            rc_rep = cli_main(["report", cmp_json])
+            self.assertEqual(rc_rep, 0)
+
+    def test_colab_tpu_smoke_script_syntax_and_no_tpu_guard(self) -> None:
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        smoke_script = repo_root / "scripts" / "colab_tpu_smoke.sh"
+        self.assertTrue(smoke_script.is_file())
+
+        proc_syntax = subprocess.run(["bash", "-n", str(smoke_script)], capture_output=True, text=True)
+        self.assertEqual(proc_syntax.returncode, 0, proc_syntax.stderr)
+
+        # Without torch_xla / active TPU, the smoke script must fail fast with exit code 2
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(repo_root / "src")
+            env["PYTHON_BIN"] = sys.executable
+            proc_guard = subprocess.run(
+                ["bash", str(smoke_script), tmp_dir],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc_guard.returncode, 2)
+            self.assertIn("PyTorch/XLA runtime with an active TPU", proc_guard.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

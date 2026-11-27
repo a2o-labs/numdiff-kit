@@ -31,6 +31,8 @@ from typing import Any, Mapping
 import torch
 import torch.nn.functional as F
 
+from .tpu import is_xla_device, probe_tpu_info, resolve_device
+
 FINGERPRINT_SCHEMA_VERSION = "numdiff-kit.fingerprint.v1"
 
 ALLOWED_SCHEMA: dict[str, set[str]] = {
@@ -48,12 +50,16 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "python_version",
         "torch_version",
         "torch_git_version",
+        "torch_xla_version",
+        "jax_version",
     },
     "runtime": {
         "backend",
         "driver_version",
         "cuda_runtime",
         "hip_runtime",
+        "xla_runtime",
+        "libtpu_version",
         "cudnn_version",
         "cublas_version",
         "miopen_version",
@@ -66,6 +72,7 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "arch_name",
         "marketing_name",
         "compute_capability",
+        "tpu_device_kind",
         "drm_vendor_device",
         "sysfs_telemetry_available",
     },
@@ -95,21 +102,44 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "vllm_batch_invariant",
         "sglang_deterministic",
         "tokenizers_parallelism",
+        "xla_matmul_precision",
+        "xla_use_bf16",
+        "xla_downcast_bf16",
+        "xla_ir_debug",
+        "xla_hlo_debug",
+        "xla_tpu_spmd_enabled",
     },
 }
 
 LEGACY_OPTIONAL_SCHEMA: dict[str, set[str]] = {
-    "runtime": {"cublas_version"},
+    "framework": {
+        "torch_xla_version",
+        "jax_version",
+    },
+    "runtime": {
+        "cublas_version",
+        "xla_runtime",
+        "libtpu_version",
+    },
+    "accelerator": {
+        "tpu_device_kind",
+    },
     "determinism_switches": {
         "float32_matmul_precision",
         "preferred_blas_library",
         "sdpa_backends_available",
+        "xla_matmul_precision",
+        "xla_use_bf16",
+        "xla_downcast_bf16",
+        "xla_ir_debug",
+        "xla_hlo_debug",
+        "xla_tpu_spmd_enabled",
     },
 }
 
 _FORBIDDEN_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     # IPv4 (4-part dotted decimal; version strings are stored in dedicated version fields,
-    # so we check IPv4/IPv6/paths/UUIDs/BDFs/emails on all string values)
+    # so we check IPv4/IPv6/paths/UUIDs/BDFs/emails/URLs/Colab tokens & runtime IDs on all string values)
     re.compile(r"/" + r"ho" + r"me/[A-Za-z0-9._-]+"),
     re.compile(r"/" + r"Us" + r"ers/[A-Za-z0-9._-]+"),
     re.compile(r"/" + r"ro" + r"ot/[A-Za-z0-9._-]+"),
@@ -121,6 +151,13 @@ _FORBIDDEN_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(r"\b[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]\b"),
     re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?![0-9A-Fa-f:])"),
+    re.compile(r"https?://", flags=re.IGNORECASE),
+    re.compile(r"googleusercontent\.com|colaboratory\.googleapis\.com", flags=re.IGNORECASE),
+    re.compile(r"\bruntimes/[A-Za-z0-9._-]+"),
+    re.compile(
+        r"\b(?:Bearer\s+[A-Za-z0-9._~+/-]+|ya29\.[A-Za-z0-9._-]+|X-Colab-Runtime-Proxy-Token)\b",
+        flags=re.IGNORECASE,
+    ),
 )
 
 _ROCM_ARCH_BASE_RE = re.compile(r"^(gfx[0-9a-zA-Z_]+)(?::[A-Za-z0-9_+:=-]+)?$")
@@ -593,6 +630,8 @@ def _infer_topology_category(backend: str, device_count: int) -> str:
         return "cpu_only"
     if device_count == 1:
         return "single_accelerator"
+    if backend == "xla":
+        return "multi_accelerator_ici"
     if backend == "rocm":
         for pat in (
             "/sys/class/drm/card*/device/xgmi_physical_id",
@@ -618,25 +657,46 @@ def collect_fingerprint(
     if isinstance(device, torch.device):
         dev_type = device.type
         run_device_str = str(device)
-    elif device == "auto":
-        dev_type = "cuda" if torch.cuda.is_available() else "cpu"
-        run_device_str = dev_type
     else:
-        resolved_dev = torch.device(device)
+        resolved_dev = resolve_device(device)
         dev_type = resolved_dev.type
         run_device_str = str(resolved_dev)
 
+    on_xla = is_xla_device(dev_type)
+    tpu_info = probe_tpu_info(env=env_map, active_xla=on_xla)
+
     hip_ver = getattr(torch.version, "hip", None)
     cuda_ver = getattr(torch.version, "cuda", None)
-    amd_info = _probe_amd_sysfs()
-    is_rocm = bool(hip_ver) or (
-        dev_type == "cuda"
-        and (bool(amd_info["drm_vendor_device"]) or bool(amd_info["arch_name"]))
-        and not cuda_ver
+    amd_info = (
+        {
+            "drm_vendor_device": [],
+            "sysfs_telemetry_available": False,
+            "amdgpu_driver_version": None,
+            "rocm_info_version": None,
+            "arch_name": None,
+            "marketing_name": None,
+            "device_count": 0,
+        }
+        if on_xla
+        else _probe_amd_sysfs()
+    )
+    is_rocm = (not on_xla) and (
+        bool(hip_ver)
+        or (
+            dev_type == "cuda"
+            and (bool(amd_info["drm_vendor_device"]) or bool(amd_info["arch_name"]))
+            and not cuda_ver
+        )
     )
 
-    if dev_type == "cpu":
-        backend = "rocm" if hip_ver else ("cuda" if cuda_ver else "cpu")
+    if on_xla:
+        backend = "xla"
+    elif dev_type == "cpu":
+        backend = (
+            "rocm"
+            if hip_ver
+            else ("cuda" if cuda_ver else ("xla" if tpu_info["pjrt_device"] == "tpu" else "cpu"))
+        )
     else:
         backend = "rocm" if is_rocm else "cuda"
 
@@ -652,7 +712,9 @@ def collect_fingerprint(
         }
     )
 
-    if torch.cuda.is_available():
+    if on_xla or backend == "xla":
+        dev_count = int(tpu_info["device_count"] or (1 if on_xla else 0))
+    elif torch.cuda.is_available():
         dev_count = int(torch.cuda.device_count())
     elif is_rocm or amd_info["drm_vendor_device"]:
         dev_count = int(amd_info.get("device_count") or len(amd_info["drm_vendor_device"]))
@@ -662,8 +724,12 @@ def collect_fingerprint(
     arch_name: str | None = None
     marketing_name: str | None = None
     compute_cap: str | None = None
+    tpu_device_kind: str | None = tpu_info["tpu_device_kind"]
 
-    if torch.cuda.is_available() and dev_count > 0:
+    if on_xla or backend == "xla":
+        arch_name = tpu_info["arch_name"]
+        marketing_name = tpu_info["marketing_name"]
+    elif torch.cuda.is_available() and dev_count > 0:
         try:
             marketing_name = torch.cuda.get_device_name(0)
         except Exception:
@@ -704,18 +770,19 @@ def collect_fingerprint(
 
     cudnn_ver: str | None = None
     miopen_ver: str | None = None
-    try:
-        if torch.backends.cudnn.is_available():
-            raw_cudnn = str(torch.backends.cudnn.version())
-            if is_rocm:
-                miopen_ver = raw_cudnn
-            else:
-                cudnn_ver = raw_cudnn
-    except Exception:
-        pass
+    if not on_xla:
+        try:
+            if torch.backends.cudnn.is_available():
+                raw_cudnn = str(torch.backends.cudnn.version())
+                if is_rocm:
+                    miopen_ver = raw_cudnn
+                else:
+                    cudnn_ver = raw_cudnn
+        except Exception:
+            pass
 
     cublas_ver = _probe_cublas_version(is_rocm=is_rocm) if backend == "cuda" else None
-    nccl_ver, rccl_ver = _nccl_or_rccl_version(is_rocm=is_rocm)
+    nccl_ver, rccl_ver = (None, None) if on_xla else _nccl_or_rccl_version(is_rocm=is_rocm)
 
     fill_uninit: bool | None = None
     if hasattr(torch.utils, "deterministic") and hasattr(
@@ -730,7 +797,7 @@ def collect_fingerprint(
         except Exception:
             f32_matmul_prec = None
 
-    pref_blas = _get_preferred_blas_library(is_rocm=is_rocm, env_map=env_map)
+    pref_blas = None if on_xla else _get_preferred_blas_library(is_rocm=is_rocm, env_map=env_map)
     sdpa_avail = probe_sdpa_backends(dev_type=dev_type)
 
     sglang_val = _normalize_enum_env(env_map, "SGLANG_DETERMINISTIC", {"0", "1", "true", "false"}, case_fold=True)
@@ -739,6 +806,11 @@ def collect_fingerprint(
             env_map, "SGLANG_ENABLE_DETERMINISTIC_INFERENCE", {"0", "1", "true", "false"}, case_fold=True
         )
 
+    if on_xla:
+        accel_dev_type = "tpu" if (tpu_info["pjrt_device"] == "tpu" or tpu_device_kind is not None) else "xla"
+    else:
+        accel_dev_type = "rocm" if (is_rocm and dev_type != "cpu") else dev_type
+
     fp: dict[str, Any] = {
         "schema_version": FINGERPRINT_SCHEMA_VERSION,
         "run_device": run_device_str,
@@ -746,12 +818,16 @@ def collect_fingerprint(
             "python_version": platform.python_version(),
             "torch_version": str(torch.__version__),
             "torch_git_version": str(getattr(torch.version, "git_version", "") or ""),
+            "torch_xla_version": tpu_info["torch_xla_version"],
+            "jax_version": tpu_info["jax_version"],
         },
         "runtime": {
             "backend": backend,
             "driver_version": driver_version,
             "cuda_runtime": str(cuda_ver) if cuda_ver else None,
             "hip_runtime": str(hip_ver) if hip_ver else amd_info["rocm_info_version"],
+            "xla_runtime": tpu_info["xla_runtime"],
+            "libtpu_version": tpu_info["libtpu_version"],
             "cudnn_version": cudnn_ver,
             "cublas_version": cublas_ver,
             "miopen_version": miopen_ver,
@@ -759,11 +835,12 @@ def collect_fingerprint(
             "rccl_version": rccl_ver,
         },
         "accelerator": {
-            "device_type": "rocm" if (is_rocm and dev_type != "cpu") else dev_type,
+            "device_type": accel_dev_type,
             "device_count": dev_count,
             "arch_name": arch_name,
             "marketing_name": marketing_name,
             "compute_capability": compute_cap,
+            "tpu_device_kind": tpu_device_kind,
             "drm_vendor_device": amd_info["drm_vendor_device"],
             "sysfs_telemetry_available": bool(amd_info["sysfs_telemetry_available"]),
         },
@@ -802,6 +879,14 @@ def collect_fingerprint(
             "sglang_deterministic": sglang_val,
             "tokenizers_parallelism": _normalize_enum_env(
                 env_map, "TOKENIZERS_PARALLELISM", {"true", "false", "0", "1"}, case_fold=True
+            ),
+            "xla_matmul_precision": tpu_info["xla_matmul_precision"],
+            "xla_use_bf16": _normalize_enum_env(env_map, "XLA_USE_BF16", {"0", "1"}),
+            "xla_downcast_bf16": _normalize_enum_env(env_map, "XLA_DOWNCAST_BF16", {"0", "1"}),
+            "xla_ir_debug": _normalize_enum_env(env_map, "XLA_IR_DEBUG", {"0", "1"}),
+            "xla_hlo_debug": _normalize_enum_env(env_map, "XLA_HLO_DEBUG", {"0", "1"}),
+            "xla_tpu_spmd_enabled": _normalize_enum_env(
+                env_map, "XLA_USE_SPMD", {"0", "1", "true", "false"}, case_fold=True
             ),
         },
     }

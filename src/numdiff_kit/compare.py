@@ -13,6 +13,8 @@ from typing import Any, Sequence
 import torch
 import torch.nn as nn
 
+from .tpu import is_xla_device, resolve_device, sync_xla
+
 
 def ord32(t: torch.Tensor) -> torch.Tensor:
     """Map IEEE-754 float32 bit patterns to monotonically ordered signed integers for ULP distance."""
@@ -64,6 +66,7 @@ def capture(model: nn.Module, idx: torch.Tensor) -> tuple[torch.Tensor, list[dic
     """Run forward pass once and record every leaf module's row-0 output in execution order."""
     records: list[dict[str, Any]] = []
     hooks = []
+    on_xla = is_xla_device(idx.device)
 
     for name, mod in model.named_modules():
         if name and len(list(mod.children())) == 0:
@@ -78,7 +81,15 @@ def capture(model: nn.Module, idx: torch.Tensor) -> tuple[torch.Tensor, list[dic
                     tensor = out[0] if isinstance(out, tuple) else out
                     if isinstance(tensor, torch.Tensor) and tensor.dim() >= 1:
                         t0 = tensor[0].detach()
-                        row0 = t0.clone().float().contiguous() if t0.device.type == "cpu" else t0.cpu().float().contiguous()
+                        if on_xla:
+                            # Keep captured slices on XLA until the full forward graph executes once.
+                            row0 = t0.clone()
+                        else:
+                            row0 = (
+                                t0.clone().float().contiguous()
+                                if t0.device.type == "cpu"
+                                else t0.cpu().float().contiguous()
+                            )
                         records.append(
                             {
                                 "module": mod_name,
@@ -96,6 +107,10 @@ def capture(model: nn.Module, idx: torch.Tensor) -> tuple[torch.Tensor, list[dic
         logits = forward_fn(idx)
     for h in hooks:
         h.remove()
+    if on_xla:
+        sync_xla(idx.device)
+        for rec in records:
+            rec["tensor"] = rec["tensor"].cpu().float().contiguous()
     l0 = logits[0].detach()
     out_logits = l0.clone().float().contiguous() if l0.device.type == "cpu" else l0.cpu().float().contiguous()
     return out_logits, records
@@ -109,12 +124,14 @@ def micro_gemm(
     m_big: int = 8,
 ) -> dict[str, Any]:
     """Compare row 0 of [1, K] x [K, N] against row 0 of [M_big, K] x [K, N]."""
-    dev = torch.device(device)
+    dev = resolve_device(device)
     gen = torch.Generator(device="cpu").manual_seed(1)
     x = torch.randn(m_big, k, generator=gen).to(device=dev, dtype=dtype)
     w = torch.randn(k, n, generator=gen).to(device=dev, dtype=dtype)
     one = x[:1] @ w
     big = (x @ w)[:1]
+    if is_xla_device(dev):
+        sync_xla(dev)
     stats = diff_stats(one, big)
     del x, w, one, big
     return {
@@ -131,12 +148,18 @@ def row_sweep(
     ms: Sequence[int] = (1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 512),
 ) -> dict[str, Any]:
     """Multiply X[:M] @ W for each M and group M values whose row 0 is bitwise identical."""
-    dev = torch.device(device)
+    dev = resolve_device(device)
     gen = torch.Generator(device="cpu").manual_seed(2)
     max_m = max(ms)
     x = torch.randn(max_m, k, generator=gen).to(device=dev, dtype=dtype)
     w = torch.randn(k, n, generator=gen).to(device=dev, dtype=dtype)
-    outs = {int(m): (x[:m] @ w)[0].detach().float().cpu() for m in ms}
+    if is_xla_device(dev):
+        outs_dev = {int(m): (x[:m] @ w)[0].detach() for m in ms}
+        sync_xla(dev)
+        outs = {m: t.cpu().float() for m, t in outs_dev.items()}
+        del outs_dev
+    else:
+        outs = {int(m): (x[:m] @ w)[0].detach().float().cpu() for m in ms}
     del x, w
 
     classes: list[list[int]] = []

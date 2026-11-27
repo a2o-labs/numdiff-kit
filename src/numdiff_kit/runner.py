@@ -23,6 +23,14 @@ import torch
 from .compare import _safe_load_artifact, capture, diff_stats, first_divergence, micro_gemm, row_sweep
 from .fingerprint import _single_sdpa_backend_ctx, collect_fingerprint
 from .model import DEFAULT_CTX, DEFAULT_VOCAB, load_model
+from .tpu import (
+    TPU_MATMUL_PRECISIONS,
+    get_xla_matmul_precision,
+    is_xla_device,
+    resolve_device,
+    set_xla_matmul_precision,
+    sync_xla,
+)
 
 SDPA_CANDIDATES: tuple[str, ...] = ("math", "flash", "efficient", "cudnn")
 
@@ -52,11 +60,13 @@ def _apply_gpu_mem_cap(device: torch.device, max_gpu_mem_fraction: float | None)
 
 
 def _pace_gpu(device: torch.device, inter_step_sleep_ms: float = 0.0, empty_cache: bool = False) -> None:
-    """Synchronize GPU, optionally release cached allocator blocks, and yield to desktop compositor."""
+    """Synchronize accelerator, optionally release cached allocator blocks, and yield to desktop compositor."""
     if empty_cache:
         gc.collect()
         if device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
+        elif is_xla_device(device):
+            sync_xla(device)
         try:
             import ctypes
 
@@ -68,6 +78,8 @@ def _pace_gpu(device: torch.device, inter_step_sleep_ms: float = 0.0, empty_cach
     if inter_step_sleep_ms > 0.0:
         if device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize(device)
+        elif is_xla_device(device):
+            sync_xla(device)
         time.sleep(float(inter_step_sleep_ms) / 1000.0)
 
 
@@ -81,15 +93,20 @@ def greedy_decode(
     """Run greedy decoding for `steps` tokens either alone or padded with `batch_rows`."""
     seq = prompt.clone()
     dev = prompt.device
+    on_xla = is_xla_device(dev)
     forward_fn = getattr(model, "forward_logits", model)
     with torch.no_grad():
         for _ in range(steps):
             x = seq if batch_rows is None else torch.cat([seq, batch_rows[:, : seq.shape[1]]], dim=0)
             nxt = forward_fn(x)[0, -1].argmax()
+            if on_xla:
+                sync_xla(dev)
             seq = torch.cat([seq, nxt.view(1, 1)], dim=1)
             if inter_step_sleep_ms > 0.0:
                 _pace_gpu(dev, inter_step_sleep_ms, empty_cache=False)
-    return seq[0, prompt.shape[1] :].tolist()
+    if on_xla:
+        sync_xla(dev)
+    return seq[0, prompt.shape[1] :].cpu().tolist()
 
 
 def aggregate_repeat_runs(
@@ -338,14 +355,13 @@ def run_suite(
     if inter_step_sleep_ms < 0.0:
         raise ValueError(f"inter_step_sleep_ms must be >= 0 (got {inter_step_sleep_ms})")
 
-    if device_str == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        device = torch.device(device_str)
+    device = resolve_device(device_str)
+    on_xla = is_xla_device(device)
     dtype = getattr(torch, dtype_str)
 
     # Run E7 subprocess BEFORE initializing GPU context / loading model in the parent process
     # so only one GPU context is active at a time under strict memory caps.
+    # Never spawn a second process on TPU/XLA because a single process owns the TPU device lock.
     e7_tmp_fd, e7_tmp_pt = (None, None)
     if device.type == "cuda":
         e7_tmp_fd, e7_tmp_pt = tempfile.mkstemp(prefix="numdiff_e7_", suffix=".pt")
@@ -597,7 +613,11 @@ def run_suite(
     if device.type != "cuda":
         exps[f"E5_sdpa_{sdpa_backend}_vs_alt"] = {
             "status": "not_applicable",
-            "reason": "SDPA backend comparison axis applies only to GPU execution.",
+            "reason": (
+                "SDPA kernel selector applies only to CUDA/ROCm GPU execution; TPU/XLA lowers attention via XLA."
+                if on_xla
+                else "SDPA backend comparison axis applies only to GPU execution."
+            ),
         }
     elif not has_sdpa_selector:
         exps[f"E5_sdpa_{sdpa_backend}_vs_alt"] = {
@@ -640,11 +660,15 @@ def run_suite(
         del avail_names, alt_entries
         _pace_gpu(device, inter_step_sleep_ms, empty_cache=True)
 
-    # E6: TF32 off vs on (`cuda` and `dtype == float32`)
+    # E6: TF32 off vs on (`cuda` + `float32`) OR TPU MXU matmul precision tiers (`xla` + `float32`)
     if device.type != "cuda" or dtype_str != "float32":
         exps["E6_tf32_off_vs_on"] = {
             "status": "not_applicable",
-            "reason": f"TF32 toggle requires device='cuda' and dtype='float32' (got device={device.type!r}, dtype={dtype_str!r}).",
+            "reason": (
+                "TF32 toggle applies only to CUDA/ROCm GPUs; see E6_tpu_matmul_precision_* on TPU/XLA."
+                if on_xla
+                else f"TF32 toggle requires device='cuda' and dtype='float32' (got device={device.type!r}, dtype={dtype_str!r})."
+            ),
         }
     else:
         orig_matmul_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
@@ -675,11 +699,65 @@ def run_suite(
         del l_tf32, r_tf32
         _pace_gpu(device, inter_step_sleep_ms, empty_cache=True)
 
+    # E6 (TPU/XLA): MXU float32 matmul precision tiers (`default` / `high` / `highest`)
+    if on_xla:
+        if dtype_str != "float32":
+            exps["E6_tpu_matmul_precision"] = {
+                "status": "not_applicable",
+                "reason": (
+                    "TPU float32 matmul precision tiers ('default', 'high', 'highest') apply only when "
+                    f"baseline dtype is float32 (got dtype={dtype_str!r})."
+                ),
+            }
+        else:
+            orig_tpu_prec = get_xla_matmul_precision() or "default"
+            tpu_prec_entries: dict[str, dict[str, Any]] = {}
+            for alt_prec in TPU_MATMUL_PRECISIONS:
+                if alt_prec == orig_tpu_prec:
+                    continue
+                applied = False
+                try:
+                    applied = set_xla_matmul_precision(alt_prec)
+                    if not applied:
+                        continue
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        l_tpu_prec, r_tpu_prec = capture(model, prompt)
+                    tpu_prec_entries[f"E6_tpu_matmul_precision_{orig_tpu_prec}_vs_{alt_prec}"] = {
+                        **diff_stats(base_logits, l_tpu_prec),
+                        "tpu_matmul_precision_base": orig_tpu_prec,
+                        "tpu_matmul_precision_alt": alt_prec,
+                        "first_divergence": first_divergence(
+                            base_rec, r_tpu_prec, device=device, dtype=dtype, sweep_ms=sweep_ms
+                        ),
+                    }
+                    del l_tpu_prec, r_tpu_prec
+                    _pace_gpu(device, inter_step_sleep_ms, empty_cache=True)
+                except Exception:
+                    continue
+                finally:
+                    if applied:
+                        try:
+                            set_xla_matmul_precision(orig_tpu_prec)
+                        except Exception:
+                            pass
+            if tpu_prec_entries:
+                exps.update(tpu_prec_entries)
+            else:
+                exps["E6_tpu_matmul_precision"] = {
+                    "status": "not_applicable",
+                    "reason": "Installed torch_xla build does not expose runtime matmul precision switching.",
+                }
+
     # E7: deterministic algorithms on vs off + CUBLAS_WORKSPACE_CONFIG=:4096:8 in subprocess
     if device.type != "cuda":
         exps["E7_deterministic_on_vs_off"] = {
             "status": "not_applicable",
-            "reason": "GPU deterministic workspace probe applies only to GPU execution.",
+            "reason": (
+                "GPU CUBLAS_WORKSPACE_CONFIG subprocess probe does not apply to single-process TPU/XLA runtimes."
+                if on_xla
+                else "GPU deterministic workspace probe applies only to GPU execution."
+            ),
         }
     else:
         try:
@@ -714,7 +792,11 @@ def run_suite(
     if device.type != "cuda":
         exps["E9_blas_backend"] = {
             "status": "not_applicable",
-            "reason": "GPU BLAS backend comparison applies only to GPU execution.",
+            "reason": (
+                "GPU cuBLAS/hipBLAS backend switching does not apply to TPU/XLA MXU execution."
+                if on_xla
+                else "GPU BLAS backend comparison applies only to GPU execution."
+            ),
         }
     elif hasattr(torch.backends.cuda, "preferred_blas_library"):
         is_rocm = bool(getattr(torch.version, "hip", None))
@@ -795,8 +877,12 @@ def run_suite(
         exps["E10_reduced_precision_reduction_off_vs_on"] = {
             "status": "not_applicable",
             "reason": (
-                "Reduced-precision GEMM reduction toggle requires device='cuda' and "
-                f"dtype in ('float16', 'bfloat16') (got device={device.type!r}, dtype={dtype_str!r})."
+                "CUDA/ROCm reduced-precision GEMM reduction flags do not apply to TPU/XLA; see E6_tpu_matmul_precision_*."
+                if on_xla
+                else (
+                    "Reduced-precision GEMM reduction toggle requires device='cuda' and "
+                    f"dtype in ('float16', 'bfloat16') (got device={device.type!r}, dtype={dtype_str!r})."
+                )
             ),
         }
     else:
@@ -868,7 +954,10 @@ def run_suite(
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                compiled_model = torch.compile(model, dynamic=False)
+                if on_xla:
+                    compiled_model = torch.compile(model, backend="openxla", dynamic=False)
+                else:
+                    compiled_model = torch.compile(model, dynamic=False)
                 if not hasattr(compiled_model, "forward_logits"):
                     compiled_model.forward_logits = lambda idx: (
                         compiled_model(idx).logits if hasattr(compiled_model(idx), "logits") else compiled_model(idx)

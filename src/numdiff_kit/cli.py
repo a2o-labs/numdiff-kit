@@ -28,14 +28,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 1. fingerprint
     p_fp = sub.add_parser("fingerprint", help="Collect an allowlisted runtime environment fingerprint.")
-    p_fp.add_argument("--device", default="auto", help="Target device (`auto`, `cpu`, `cuda`).")
+    p_fp.add_argument("--device", default="auto", help="Target device (`auto`, `cpu`, `cuda`, `tpu`, `xla`).")
     p_fp.add_argument("--out", default=None, help="Optional path to write fingerprint JSON.")
 
     # 2. run
     p_run = sub.add_parser("run", help="Run single-setting perturbation suite and save artifacts.")
     p_run.add_argument("--tag", required=True, help="Run tag (writes `<out>/<tag>.pt` and `<out>/<tag>.json`).")
     p_run.add_argument("--out", default="out", help="Output directory (default: `out`).")
-    p_run.add_argument("--device", default="auto", help="Device (`auto`, `cpu`, `cuda`).")
+    p_run.add_argument("--device", default="auto", help="Device (`auto`, `cpu`, `cuda`, `tpu`, `xla`).")
     p_run.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
     p_run.add_argument("--hf-model", default=None, help="Optional public Hugging Face causal LM ID.")
     p_run.add_argument("--seed", type=int, default=0, help="Random seed for weights and inputs.")
