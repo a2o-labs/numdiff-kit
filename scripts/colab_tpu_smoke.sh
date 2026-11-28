@@ -43,9 +43,10 @@ if not is_tpu_available():
 dev = get_xla_device()
 info = probe_tpu_info(active_xla=True)
 print(
-    f"TPU preflight OK: torch={torch.__version__} torch_xla={info['torch_xla_version']} "
-    f"libtpu={info['libtpu_version']} xla_runtime={info['xla_runtime']} "
-    f"kind={info['tpu_device_kind']} arch={info['arch_name']} device={dev}"
+    f"TPU preflight OK: torch={torch.__version__} torch_tpu={info['torch_tpu_version']} "
+    f"torch_xla={info['torch_xla_version']} libtpu={info['libtpu_version']} "
+    f"xla_runtime={info['xla_runtime']} kind={info['tpu_device_kind']} "
+    f"arch={info['arch_name']} device={dev}"
 )
 PY
 

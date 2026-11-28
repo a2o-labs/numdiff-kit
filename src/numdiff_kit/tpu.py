@@ -13,11 +13,14 @@ from __future__ import annotations
 import importlib.metadata
 import os
 import re
+import warnings
 from typing import Any, Mapping
 
 import torch
 
 TPU_MATMUL_PRECISIONS: tuple[str, ...] = ("default", "high", "highest")
+_NATIVE_TPU_TO_CANONICAL_PREC = {"medium": "default", "high": "high", "highest": "highest"}
+_CANONICAL_TO_NATIVE_TPU_PREC = {"default": "medium", "high": "high", "highest": "highest"}
 
 _VERSION_TOKEN_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z._-]+)?$")
 _TPU_KIND_RE = re.compile(
@@ -66,22 +69,40 @@ def _import_xla_model() -> Any | None:
         return None
 
 
+def _has_native_torch_tpu() -> bool:
+    """Return True when PyTorch's native PrivateUse1 `torch_tpu` backend is active."""
+    if not hasattr(torch, "tpu"):
+        return False
+    accel = getattr(torch, "accelerator", None)
+    if accel is None:
+        return False
+    try:
+        if not accel.is_available():
+            return False
+        cur = accel.current_accelerator()
+        return cur is not None and str(getattr(cur, "type", cur)).strip().lower() == "tpu"
+    except Exception:
+        return False
+
+
 def is_xla_device(device: torch.device | str | None) -> bool:
-    """Return True if `device` refers to a PyTorch/XLA or TPU execution target."""
+    """Return True if `device` refers to a PyTorch TPU (`tpu` via `torch_tpu`) or `xla` target."""
     if device is None:
         return False
     if isinstance(device, torch.device):
-        return device.type == "xla"
+        return device.type in ("xla", "tpu")
     s = str(device).strip().lower()
     return s in ("tpu", "xla") or s.startswith(("tpu:", "xla:"))
 
 
 def get_xla_device(index: int | None = None) -> torch.device:
-    """Resolve an active PyTorch/XLA `torch.device` (supporting both modern and legacy APIs)."""
+    """Resolve an active TPU `torch.device` (native `torch_tpu` first, then `torch_xla`)."""
+    if _has_native_torch_tpu():
+        return torch.device(f"tpu:{index}") if index is not None else torch.device("tpu")
     tx = _import_torch_xla()
     if tx is None:
         raise RuntimeError(
-            "TPU/XLA device requested, but `torch_xla` is not installed in this Python environment."
+            "TPU/XLA device requested, but neither native `torch_tpu` nor `torch_xla` is available in this Python environment."
         )
     if hasattr(tx, "device"):
         try:
@@ -95,7 +116,9 @@ def get_xla_device(index: int | None = None) -> torch.device:
 
 
 def is_tpu_available(env: Mapping[str, str] | None = None) -> bool:
-    """Return True only when `torch_xla` is importable and reports an active TPU backend."""
+    """Return True when either native `torch_tpu` or `torch_xla` reports an active TPU backend."""
+    if _has_native_torch_tpu():
+        return True
     tx = _import_torch_xla()
     if tx is None:
         return False
@@ -147,9 +170,24 @@ def resolve_device(device_spec: str | torch.device) -> torch.device:
 
 
 def sync_xla(device: torch.device | str | None = None) -> None:
-    """Materialize pending lazy XLA graphs when executing on an XLA/TPU device."""
+    """Materialize pending TPU/XLA operations on native `torch_tpu` or `torch_xla`."""
     if device is not None and not is_xla_device(device):
         return
+    if _has_native_torch_tpu() or (isinstance(device, torch.device) and device.type == "tpu"):
+        accel = getattr(torch, "accelerator", None)
+        if accel is not None and hasattr(accel, "synchronize"):
+            try:
+                accel.synchronize()
+                return
+            except Exception:
+                pass
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "synchronize"):
+            try:
+                tpu_mod.synchronize()
+                return
+            except Exception:
+                pass
     tx = _import_torch_xla()
     if tx is not None and hasattr(tx, "sync"):
         try:
@@ -198,7 +236,14 @@ def normalize_tpu_device_kind(raw: Any) -> tuple[str | None, str | None, str | N
 
 
 def get_xla_matmul_precision() -> str | None:
-    """Query active XLA TPU matmul precision (`'default'`, `'high'`, or `'highest'`)."""
+    """Query active TPU/XLA float32 matmul precision (`'default'`, `'high'`, or `'highest'`)."""
+    if _has_native_torch_tpu() and hasattr(torch, "get_float32_matmul_precision"):
+        try:
+            raw = str(torch.get_float32_matmul_precision() or "").strip().lower()
+            if raw in _NATIVE_TPU_TO_CANONICAL_PREC:
+                return _NATIVE_TPU_TO_CANONICAL_PREC[raw]
+        except Exception:
+            pass
     tx = _import_torch_xla()
     if tx is not None:
         xlac = getattr(tx, "_XLAC", None)
@@ -213,10 +258,14 @@ def get_xla_matmul_precision() -> str | None:
 
 
 def set_xla_matmul_precision(precision: str) -> bool:
-    """Set XLA TPU matmul precision (`'default'`, `'high'`, or `'highest'`). Returns True if applied."""
+    """Set TPU/XLA float32 matmul precision (`'default'`, `'high'`, or `'highest'`). Returns True if applied."""
     norm = str(precision).strip().lower()
     if norm not in TPU_MATMUL_PRECISIONS:
         raise ValueError(f"Unsupported TPU matmul precision: {precision!r} (expected {TPU_MATMUL_PRECISIONS})")
+    if _has_native_torch_tpu() and hasattr(torch, "set_float32_matmul_precision"):
+        native_mode = _CANONICAL_TO_NATIVE_TPU_PREC[norm]
+        torch.set_float32_matmul_precision(native_mode)
+        return True
     tx = _import_torch_xla()
     if tx is None:
         return False
@@ -230,8 +279,10 @@ def set_xla_matmul_precision(precision: str) -> bool:
 def probe_tpu_info(env: Mapping[str, str] | None = None, active_xla: bool = False) -> dict[str, Any]:
     """Collect strictly allowlisted TPU/XLA framework, runtime, and chip metadata."""
     env_map = os.environ if env is None else env
+    native_tpu = _has_native_torch_tpu()
     tx = _import_torch_xla()
 
+    torch_tpu_ver = _pkg_version("torch_tpu", "torch-tpu")
     torch_xla_ver: str | None = None
     if tx is not None:
         torch_xla_ver = _sanitize_version(getattr(tx, "__version__", None))
@@ -245,6 +296,9 @@ def probe_tpu_info(env: Mapping[str, str] | None = None, active_xla: bool = Fals
     raw_pjrt = str(env_map.get("PJRT_DEVICE", "")).strip().lower()
     if raw_pjrt in _PJRT_DEVICES_ALLOWED:
         pjrt_dev = raw_pjrt
+
+    if pjrt_dev is None and native_tpu:
+        pjrt_dev = "tpu"
 
     rt = getattr(tx, "runtime", None) if tx is not None else None
     if pjrt_dev is None and rt is not None and hasattr(rt, "device_type"):
@@ -265,10 +319,22 @@ def probe_tpu_info(env: Mapping[str, str] | None = None, active_xla: bool = Fals
             except Exception:
                 pass
 
-    xla_runtime: str | None = f"pjrt:{pjrt_dev}" if pjrt_dev else ("xla" if (tx is not None or active_xla) else None)
+    xla_runtime: str | None = f"pjrt:{pjrt_dev}" if pjrt_dev else ("xla" if (tx is not None or native_tpu or active_xla) else None)
 
     raw_kind_candidates: list[Any] = []
-    if tx is not None and (active_xla or pjrt_dev == "tpu"):
+    if native_tpu or (tx is not None and (active_xla or pjrt_dev == "tpu")):
+        # Prefer explicit TPU_ACCELERATOR_TYPE (e.g. 'v5e-1') over chip family ('TPU v5e') when available.
+        for env_k in ("TPU_ACCELERATOR_TYPE", "TPU_CHIPS_PER_HOST_BOUNDS"):
+            v = env_map.get(env_k)
+            if v:
+                raw_kind_candidates.append(v)
+        if native_tpu and hasattr(torch, "tpu") and hasattr(torch.tpu, "get_device_name"):
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    raw_kind_candidates.append(torch.tpu.get_device_name(0))
+            except Exception:
+                pass
         if rt is not None:
             for attr in ("tpu_device_kind", "device_type"):
                 fn = getattr(rt, attr, None)
@@ -277,11 +343,6 @@ def probe_tpu_info(env: Mapping[str, str] | None = None, active_xla: bool = Fals
                         raw_kind_candidates.append(fn())
                     except Exception:
                         pass
-        # Read torch_xla TPU env metadata ONLY through strict regex allowlist (never COLAB_TPU_ADDR / URLs).
-        for env_k in ("TPU_ACCELERATOR_TYPE", "TPU_CHIPS_PER_HOST_BOUNDS"):
-            v = env_map.get(env_k)
-            if v:
-                raw_kind_candidates.append(v)
     else:
         v = env_map.get("TPU_ACCELERATOR_TYPE")
         if v:
@@ -296,9 +357,8 @@ def probe_tpu_info(env: Mapping[str, str] | None = None, active_xla: bool = Fals
             tpu_device_kind, arch_name, marketing_name = kind, arch, mkt
             break
 
-    # If on TPU without a specific chip model string, probe /dev/accel* or libtpu metadata fallback safely.
+    # If on TPU without a specific chip model string, probe torch_xla._XLAC metadata fallback safely.
     if (active_xla or pjrt_dev == "tpu") and tpu_device_kind is None:
-        # Check optional TPU generation hint exposed by torch_xla._XLAC if present.
         xlac = getattr(tx, "_XLAC", None) if tx is not None else None
         if xlac is not None and hasattr(xlac, "_xla_get_device_attributes"):
             try:
@@ -313,8 +373,15 @@ def probe_tpu_info(env: Mapping[str, str] | None = None, active_xla: bool = Fals
                 pass
 
     device_count = 0
-    if active_xla or pjrt_dev == "tpu":
-        if tx is not None and hasattr(tx, "devices"):
+    if active_xla or native_tpu or pjrt_dev == "tpu":
+        if native_tpu:
+            accel = getattr(torch, "accelerator", None)
+            if accel is not None and hasattr(accel, "device_count"):
+                try:
+                    device_count = int(accel.device_count())
+                except Exception:
+                    pass
+        if device_count == 0 and tx is not None and hasattr(tx, "devices"):
             try:
                 devs = tx.devices()
                 if isinstance(devs, (list, tuple)):
@@ -333,12 +400,13 @@ def probe_tpu_info(env: Mapping[str, str] | None = None, active_xla: bool = Fals
                     device_count = len(xm.get_xla_supported_devices())
                 except Exception:
                     pass
-        if device_count == 0 and active_xla:
+        if device_count == 0 and (active_xla or native_tpu):
             device_count = 1
 
-    matmul_prec = get_xla_matmul_precision() if (active_xla or pjrt_dev == "tpu") else None
+    matmul_prec = get_xla_matmul_precision() if (active_xla or native_tpu or pjrt_dev == "tpu") else None
 
     return {
+        "torch_tpu_version": torch_tpu_ver,
         "torch_xla_version": torch_xla_ver,
         "jax_version": jax_ver,
         "libtpu_version": libtpu_ver,

@@ -1146,7 +1146,7 @@ class TestMultiDeviceTPUSupport(unittest.TestCase):
         # Backward compatibility: legacy v0.2 fingerprint lacking TPU optional keys still validates
         legacy_fp = copy.deepcopy(fp)
         for sec, keys in (
-            ("framework", ("torch_xla_version", "jax_version")),
+            ("framework", ("torch_tpu_version", "torch_xla_version", "jax_version")),
             ("runtime", ("xla_runtime", "libtpu_version")),
             ("accelerator", ("tpu_device_kind",)),
             (
@@ -1332,6 +1332,83 @@ class TestMultiDeviceTPUSupport(unittest.TestCase):
             )
             self.assertEqual(proc_guard.returncode, 2)
             self.assertIn("PyTorch/XLA runtime with an active TPU", proc_guard.stderr)
+
+    def test_native_torch_tpu_backend_fingerprint_and_precision_mapping(self) -> None:
+        from unittest import mock
+
+        from numdiff_kit.fingerprint import _infer_topology_category, collect_fingerprint, validate_fingerprint_allowlist
+        from numdiff_kit.tpu import (
+            get_xla_matmul_precision,
+            is_xla_device,
+            probe_tpu_info,
+            set_xla_matmul_precision,
+        )
+
+        self.assertTrue(is_xla_device("tpu"))
+        self.assertTrue(is_xla_device("tpu:0"))
+
+        fake_accel = mock.MagicMock()
+        fake_accel.is_available.return_value = True
+        cur_dev = mock.MagicMock()
+        cur_dev.type = "tpu"
+        fake_accel.current_accelerator.return_value = cur_dev
+        fake_accel.device_count.return_value = 1
+
+        fake_tpu_mod = mock.MagicMock()
+        fake_tpu_mod.get_device_name.return_value = "TPU v5e"
+
+        prec_box = {"val": "medium"}
+
+        def _fake_get_f32() -> str:
+            return prec_box["val"]
+
+        def _fake_set_f32(v: str) -> None:
+            prec_box["val"] = v
+
+        def _fake_pkg(*names: str) -> str | None:
+            m = {"torch_tpu": "0.2.0", "libtpu": "0.0.50", "jax": "0.11.2"}
+            for n in names:
+                if n in m:
+                    return m[n]
+            return None
+
+        fake_dev = mock.MagicMock(spec=torch.device)
+        fake_dev.type = "tpu"
+        fake_dev.__str__.return_value = "tpu:0"
+
+        with (
+            mock.patch.object(torch, "tpu", fake_tpu_mod, create=True),
+            mock.patch.object(torch, "accelerator", fake_accel, create=True),
+            mock.patch("numdiff_kit.tpu._import_torch_xla", return_value=None),
+            mock.patch("numdiff_kit.tpu._pkg_version", side_effect=_fake_pkg),
+            mock.patch("torch.get_float32_matmul_precision", side_effect=_fake_get_f32),
+            mock.patch("torch.set_float32_matmul_precision", side_effect=_fake_set_f32),
+            mock.patch("numdiff_kit.fingerprint.resolve_device", return_value=fake_dev),
+        ):
+            self.assertEqual(get_xla_matmul_precision(), "default")
+            self.assertTrue(set_xla_matmul_precision("high"))
+            self.assertEqual(prec_box["val"], "high")
+            self.assertEqual(get_xla_matmul_precision(), "high")
+            self.assertTrue(set_xla_matmul_precision("highest"))
+            self.assertEqual(prec_box["val"], "highest")
+            self.assertTrue(set_xla_matmul_precision("default"))
+            self.assertEqual(prec_box["val"], "medium")
+
+            info = probe_tpu_info(env={"PJRT_DEVICE": "TPU", "TPU_ACCELERATOR_TYPE": "v5e-1"}, active_xla=True)
+            self.assertEqual(info["torch_tpu_version"], "0.2.0")
+            self.assertIsNone(info["torch_xla_version"])
+            self.assertEqual(info["libtpu_version"], "0.0.50")
+            self.assertEqual(info["tpu_device_kind"], "TPU v5e-1")
+            self.assertEqual(info["arch_name"], "tpu_v5e")
+            self.assertEqual(info["device_count"], 1)
+
+            fp = collect_fingerprint(device="tpu", env={"PJRT_DEVICE": "TPU", "TPU_ACCELERATOR_TYPE": "v5e-1"})
+            validate_fingerprint_allowlist(fp, require_all_current_keys=True)
+            self.assertEqual(fp["runtime"]["backend"], "torch_tpu")
+            self.assertEqual(fp["framework"]["torch_tpu_version"], "0.2.0")
+            self.assertEqual(fp["accelerator"]["device_type"], "tpu")
+            self.assertEqual(fp["accelerator"]["tpu_device_kind"], "TPU v5e-1")
+            self.assertEqual(_infer_topology_category("torch_tpu", 4), "multi_accelerator_ici")
 
 
 if __name__ == "__main__":

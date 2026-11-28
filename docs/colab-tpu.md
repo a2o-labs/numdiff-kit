@@ -1,6 +1,6 @@
 # Cloud TPU & Colab TPU (`v5e-1`, PyTorch/XLA) Guide
 
-`numdiff-kit` supports Google Cloud TPU and Colab TPU runtimes (such as `v5e-1`) via **PyTorch/XLA** (`torch_xla`). Using PyTorch/XLA keeps the exact `nn.Module` architecture, deterministic CPU weight seeding (`TinyGPT` and optional Hugging Face causal LMs), leaf-module forward-hook capture, and `weights_only=True` `.pt` artifact layout identical across CPU, NVIDIA CUDA, AMD ROCm, and Google Cloud TPU — so a `.pt` artifact captured on TPU can be compared directly against CPU or GPU runs via `numdiff-kit compare` and `numdiff-kit report`.
+`numdiff-kit` supports Google Cloud TPU and Colab TPU runtimes (such as `v5e-1`) via **native PyTorch `torch_tpu`** (`PrivateUse1 -> 'tpu'`, `torch.device("tpu")`, shipped on 2026 Colab TPU v5e-1 runtimes with `libtpu`) and **PyTorch/XLA** (`torch_xla`, `torch.device("xla")`). Using native PyTorch on TPU keeps the exact `nn.Module` architecture, deterministic CPU weight seeding (`TinyGPT` and optional Hugging Face causal LMs), leaf-module forward-hook capture, and `weights_only=True` `.pt` artifact layout identical across CPU, NVIDIA CUDA, AMD ROCm, and Google Cloud TPU — so a `.pt` artifact captured on TPU can be compared directly against CPU or GPU runs via `numdiff-kit compare` and `numdiff-kit report`.
 
 ---
 
@@ -41,6 +41,7 @@ The script:
 
 The closed allowlist (`ALLOWED_SCHEMA` in `src/numdiff_kit/fingerprint.py`) explicitly includes the following TPU/XLA keys (also listed in `LEGACY_OPTIONAL_SCHEMA` for backward compatibility with v0.1/v0.2 artifacts):
 
+- `framework.torch_tpu_version`: sanitized native `torch_tpu` package version if installed (or `null`).
 - `framework.torch_xla_version`: sanitized `torch_xla` package version (or `null`).
 - `framework.jax_version`: sanitized `jax` package metadata version if installed (or `null`, read without importing `jax` so single-process TPU ownership is never contested).
 - `runtime.xla_runtime`: normalized PJRT/XLA runtime tag (e.g., `"pjrt:tpu"`).

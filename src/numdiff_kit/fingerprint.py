@@ -50,6 +50,7 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "python_version",
         "torch_version",
         "torch_git_version",
+        "torch_tpu_version",
         "torch_xla_version",
         "jax_version",
     },
@@ -113,6 +114,7 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
 
 LEGACY_OPTIONAL_SCHEMA: dict[str, set[str]] = {
     "framework": {
+        "torch_tpu_version",
         "torch_xla_version",
         "jax_version",
     },
@@ -630,7 +632,7 @@ def _infer_topology_category(backend: str, device_count: int) -> str:
         return "cpu_only"
     if device_count == 1:
         return "single_accelerator"
-    if backend == "xla":
+    if backend in ("xla", "torch_tpu"):
         return "multi_accelerator_ici"
     if backend == "rocm":
         for pat in (
@@ -690,12 +692,20 @@ def collect_fingerprint(
     )
 
     if on_xla:
-        backend = "xla"
+        backend = "torch_tpu" if (dev_type == "tpu" and tpu_info.get("torch_tpu_version")) else "xla"
     elif dev_type == "cpu":
         backend = (
             "rocm"
             if hip_ver
-            else ("cuda" if cuda_ver else ("xla" if tpu_info["pjrt_device"] == "tpu" else "cpu"))
+            else (
+                "cuda"
+                if cuda_ver
+                else (
+                    "torch_tpu"
+                    if (tpu_info.get("torch_tpu_version") and tpu_info["pjrt_device"] == "tpu")
+                    else ("xla" if tpu_info["pjrt_device"] == "tpu" else "cpu")
+                )
+            )
         )
     else:
         backend = "rocm" if is_rocm else "cuda"
@@ -712,7 +722,7 @@ def collect_fingerprint(
         }
     )
 
-    if on_xla or backend == "xla":
+    if on_xla or backend in ("xla", "torch_tpu"):
         dev_count = int(tpu_info["device_count"] or (1 if on_xla else 0))
     elif torch.cuda.is_available():
         dev_count = int(torch.cuda.device_count())
@@ -726,7 +736,7 @@ def collect_fingerprint(
     compute_cap: str | None = None
     tpu_device_kind: str | None = tpu_info["tpu_device_kind"]
 
-    if on_xla or backend == "xla":
+    if on_xla or backend in ("xla", "torch_tpu"):
         arch_name = tpu_info["arch_name"]
         marketing_name = tpu_info["marketing_name"]
     elif torch.cuda.is_available() and dev_count > 0:
@@ -818,6 +828,7 @@ def collect_fingerprint(
             "python_version": platform.python_version(),
             "torch_version": str(torch.__version__),
             "torch_git_version": str(getattr(torch.version, "git_version", "") or ""),
+            "torch_tpu_version": tpu_info.get("torch_tpu_version"),
             "torch_xla_version": tpu_info["torch_xla_version"],
             "jax_version": tpu_info["jax_version"],
         },
