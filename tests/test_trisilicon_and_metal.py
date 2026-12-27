@@ -18,7 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import torch
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - optional for torchless Apple Metal/MLX hosts
+    torch = None  # type: ignore[assignment]
 
 import numdiff_kit
 from numdiff_kit import cli, metal
@@ -49,6 +53,10 @@ from numdiff_kit.trisilicon import (
     run_trisilicon,
     validate_trisilicon_schema,
 )
+
+_requires_torch = pytest.mark.skipif(torch is None, reason="requires PyTorch")
+# `.runner` drives torch model forward passes and is torch-only by design.
+_TORCH_ONLY_LAZY_MODULES = frozenset({".runner"})
 
 
 def _make_npy_bytes(
@@ -107,6 +115,7 @@ def _make_mixed_bundle(tmp_path: Path) -> tuple[Path, Path, Path]:
     return cuda_pt, rocm_pt, metal_npz
 
 
+@_requires_torch
 def test_t1_mixed_pt_npz_trisilicon_pass_and_cli(tmp_path: Path) -> None:
     cuda_pt, rocm_pt, metal_npz = _make_mixed_bundle(tmp_path)
     out_json = tmp_path / "tri.json"
@@ -175,7 +184,9 @@ def test_t2_signed_zero_fp32_and_bf16(tmp_path: Path) -> None:
     rc = cli.main(["trisilicon", "--cuda", str(p_pos), "--rocm", str(p_pos), "--metal", str(p_neg)])
     assert rc == 1
 
-    # Helper sanity check via compare.raw_diff_tensors
+
+@_requires_torch
+def test_t2b_compare_raw_diff_tensors_torch_helper() -> None:
     ta = torch.tensor([0.0, 1.0], dtype=torch.bfloat16)
     tb = torch.tensor([-0.0, 1.0], dtype=torch.bfloat16)
     dr = raw_diff_tensors(ta, tb, name="z")
@@ -287,6 +298,7 @@ def test_t4_uint8_and_int8_single_bit_flip() -> None:
     assert di["max_ulp"] == 1
 
 
+@_requires_torch
 @pytest.mark.parametrize("fault_mode", ["flip_1bit", "neg_zero", "swap_tensor"])
 def test_t5_plant_fault_3_of_3_caught_and_inputs_unmodified(tmp_path: Path, fault_mode: str) -> None:
     cuda_pt, rocm_pt, metal_npz = _make_mixed_bundle(tmp_path)
@@ -305,6 +317,7 @@ def test_t5_plant_fault_3_of_3_caught_and_inputs_unmodified(tmp_path: Path, faul
         assert p.read_bytes() == content
 
 
+@_requires_torch
 def test_t6_hollow_green_trap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cuda_pt, rocm_pt, metal_npz = _make_mixed_bundle(tmp_path)
 
@@ -335,7 +348,7 @@ def test_t6_hollow_green_trap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert doc["exit_code"] == 2
 
 
-def test_t7_reject_pickled_npz_and_malicious_pt(tmp_path: Path) -> None:
+def test_t7_reject_pickled_npz(tmp_path: Path) -> None:
     # Malicious object dtype .npz
     bad_npz = tmp_path / "obj.npz"
     with zipfile.ZipFile(bad_npz, "w") as zf:
@@ -347,6 +360,12 @@ def test_t7_reject_pickled_npz_and_malicious_pt(tmp_path: Path) -> None:
     save_npz_artifact(str(ok_npz), {"x": RawTensor("x", "float32", (1,), struct.pack("<f", 1.0))})
     rc_npz = cli.main(["trisilicon", "--cuda", str(ok_npz), "--rocm", str(ok_npz), "--metal", str(bad_npz)])
     assert rc_npz == 2
+
+
+@_requires_torch
+def test_t7_reject_malicious_pt(tmp_path: Path) -> None:
+    ok_npz = tmp_path / "ok.npz"
+    save_npz_artifact(str(ok_npz), {"x": RawTensor("x", "float32", (1,), struct.pack("<f", 1.0))})
 
     # Malicious .pt using __reduce__ to create a marker file
     marker = tmp_path / "pwned.marker"
@@ -426,6 +445,8 @@ def test_npy_v2_and_v3_headers(tmp_path: Path, ver: tuple[int, int]) -> None:
 
 
 def test_t8_metal_fingerprint_allowlist_pii_and_capacity_floats(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Force Linux platform so this check passes identically on Linux and macOS M4 hosts.
+    monkeypatch.setattr(metal, "_system", lambda: "Linux")
     # Linux default mlx fingerprint
     fp_linux = collect_fingerprint(device="mlx")
     validate_fingerprint_allowlist(fp_linux, require_all_current_keys=True)
@@ -529,6 +550,7 @@ def test_t8_metal_fingerprint_allowlist_pii_and_capacity_floats(monkeypatch: pyt
     validate_fingerprint_allowlist(legacy, require_all_current_keys=False)
 
 
+@_requires_torch
 @pytest.mark.parametrize(
     ("mm", "fp_fn", "expected"),
     [
@@ -586,6 +608,7 @@ def test_t10_zero_torch_import_and_cli(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
+@_requires_torch
 def test_t11_schema_additional_properties_rejected(tmp_path: Path) -> None:
     cuda_pt, rocm_pt, metal_npz = _make_mixed_bundle(tmp_path)
     doc = run_trisilicon(str(cuda_pt), str(rocm_pt), str(metal_npz))
@@ -606,4 +629,68 @@ def test_t11_schema_additional_properties_rejected(tmp_path: Path) -> None:
 
 def test_public_lazy_exports_complete() -> None:
     for sym in numdiff_kit.__all__:
+        target = numdiff_kit._LAZY_EXPORTS.get(sym)
+        if torch is None and target is not None and target[0] in _TORCH_ONLY_LAZY_MODULES:
+            continue
         assert hasattr(numdiff_kit, sym), f"Missing export: {sym}"
+
+
+def test_t12_mlx_top_level_device_info_preferred_with_fallback() -> None:
+    class _MetalFail:
+        @staticmethod
+        def device_info() -> dict[str, Any]:
+            raise AssertionError("deprecated path called")
+
+    class _FakeMXTop:
+        metal = _MetalFail()
+
+        @staticmethod
+        def device_info() -> dict[str, Any]:
+            return {"device_name": "Apple M4"}
+
+    assert metal._read_mlx_device_info(_FakeMXTop()) == {"device_name": "Apple M4"}
+
+    class _MetalFallback:
+        @staticmethod
+        def device_info() -> dict[str, Any]:
+            return {"device_name": "Apple M4"}
+
+    class _FakeMXLegacy:
+        metal = _MetalFallback()
+
+    assert metal._read_mlx_device_info(_FakeMXLegacy()) == {"device_name": "Apple M4"}
+
+    class _FakeMXEmpty:
+        pass
+
+    assert metal._read_mlx_device_info(None) is None
+    assert metal._read_mlx_device_info(_FakeMXEmpty()) is None
+
+
+def test_t13_compare_zero_torch_import_and_clear_error() -> None:
+    env = dict(os.environ)
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = repo_src
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    code = (
+        "import sys\n"
+        "sys.modules['torch'] = None\n"
+        "import numdiff_kit as n\n"
+        "[getattr(n, s) for s in n.__all__ if n._LAZY_EXPORTS.get(s, ('',))[0] != '.runner']\n"
+        "try:\n"
+        "    n.aggregate_repeat_runs\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise SystemExit('runner unexpectedly importable without torch')\n"
+        "from numdiff_kit.compare import raw_diff_tensors, ord32\n"
+        "assert callable(raw_diff_tensors)\n"
+        "try:\n"
+        "    ord32(None)\n"
+        "except ImportError as exc:\n"
+        "    assert 'requires PyTorch' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise SystemExit('ord32 did not raise ImportError without torch')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

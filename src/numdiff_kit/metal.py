@@ -118,13 +118,17 @@ def _read_mlx_device_info(mx: Any) -> Mapping[str, Any] | None:
     if mx is None:
         return None
     metal_mod = getattr(mx, "metal", None)
-    if metal_mod is None or not hasattr(metal_mod, "device_info"):
-        return None
-    try:
-        info = metal_mod.device_info()
-        return info if isinstance(info, Mapping) else None
-    except Exception:
-        return None
+    # Prefer top-level mx.device_info() (mlx >= 0.33.0); mx.metal.device_info() is deprecated.
+    for reader in (getattr(mx, "device_info", None), getattr(metal_mod, "device_info", None)):
+        if not callable(reader):
+            continue
+        try:
+            info = reader()
+        except Exception:
+            continue
+        if isinstance(info, Mapping):
+            return info
+    return None
 
 
 def is_mlx_metal_available(env: Mapping[str, str] | None = None) -> bool:

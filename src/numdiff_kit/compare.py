@@ -10,20 +10,37 @@ import hashlib
 import json
 from typing import Any, Sequence
 
-import torch
-import torch.nn as nn
+try:
+    import torch
+    import torch.nn as nn
+except ImportError:  # pragma: no cover - optional for torchless Apple Metal/MLX hosts
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
 
 from .tpu import is_xla_device, resolve_device, sync_xla
+
+_DEFAULT_DTYPE: Any = torch.float32 if torch is not None else None
+
+
+def _require_torch(api: str) -> Any:
+    if torch is None:
+        raise ImportError(
+            f"numdiff_kit.compare.{api} requires PyTorch; install 'torch' or use the zero-PyTorch "
+            "'.npz' path (numdiff_kit.bitexact / numdiff_kit.trisilicon)."
+        )
+    return torch
 
 
 def ord32(t: torch.Tensor) -> torch.Tensor:
     """Map IEEE-754 float32 bit patterns to monotonically ordered signed integers for ULP distance."""
+    _require_torch("ord32")
     bits = t.float().contiguous().view(torch.int32).to(torch.int64)
     return torch.where(bits < 0, -(bits & 0x7FFFFFFF), bits)
 
 
 def tensor_sha16(t: torch.Tensor) -> str:
     """Compute a 16-hex SHA-256 digest of a tensor's contiguous float32 representation."""
+    _require_torch("tensor_sha16")
     arr = t.detach().float().cpu().contiguous()
     st = arr.untyped_storage()
     nbytes = int(st.nbytes())
@@ -33,6 +50,7 @@ def tensor_sha16(t: torch.Tensor) -> str:
 
 def diff_stats(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
     """Compare two tensors and report bitwise equality, hash digests, max abs/rel/ULP, and argmax flips."""
+    _require_torch("diff_stats")
     a_f = a.detach().float().cpu().contiguous()
     b_f = b.detach().float().cpu().contiguous()
     if a_f.shape != b_f.shape:
@@ -64,6 +82,7 @@ def diff_stats(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
 
 def raw_diff_tensors(a: torch.Tensor, b: torch.Tensor, name: str = "tensor") -> dict[str, Any]:
     """Compare two PyTorch tensors at exact raw-bit granularity without `.float()` upcasting."""
+    _require_torch("raw_diff_tensors")
     from .artifacts import torch_tensor_to_raw
     from .bitexact import diff_raw_tensors
 
@@ -72,6 +91,7 @@ def raw_diff_tensors(a: torch.Tensor, b: torch.Tensor, name: str = "tensor") -> 
 
 def capture(model: nn.Module, idx: torch.Tensor) -> tuple[torch.Tensor, list[dict[str, Any]]]:
     """Run forward pass once and record every leaf module's row-0 output in execution order."""
+    _require_torch("capture")
     records: list[dict[str, Any]] = []
     hooks = []
     on_xla = is_xla_device(idx.device)
@@ -132,6 +152,7 @@ def micro_gemm(
     m_big: int = 8,
 ) -> dict[str, Any]:
     """Compare row 0 of [1, K] x [K, N] against row 0 of [M_big, K] x [K, N]."""
+    _require_torch("micro_gemm")
     dev = resolve_device(device)
     gen = torch.Generator(device="cpu").manual_seed(1)
     x = torch.randn(m_big, k, generator=gen).to(device=dev, dtype=dtype)
@@ -156,6 +177,7 @@ def row_sweep(
     ms: Sequence[int] = (1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 512),
 ) -> dict[str, Any]:
     """Multiply X[:M] @ W for each M and group M values whose row 0 is bitwise identical."""
+    _require_torch("row_sweep")
     dev = resolve_device(device)
     gen = torch.Generator(device="cpu").manual_seed(2)
     max_m = max(ms)
@@ -206,11 +228,12 @@ def first_divergence(
     rec_a: Sequence[Any],
     rec_b: Sequence[Any],
     device: torch.device | str = "cpu",
-    dtype: torch.dtype = torch.float32,
+    dtype: torch.dtype = _DEFAULT_DTYPE,
     attach_row_sweep: bool = True,
     sweep_ms: Sequence[int] = (1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 512),
 ) -> dict[str, Any] | None:
     """Find the first leaf module in execution order whose output differs, with optional GEMM row sweep."""
+    _require_torch("first_divergence")
     for raw_a, raw_b in zip(rec_a, rec_b):
         na, ta, kn_a = _normalize_record(raw_a)
         nb, tb, _ = _normalize_record(raw_b)
@@ -276,6 +299,7 @@ def evaluate_thresholds(
 
 def _safe_load_artifact(path: str) -> dict[str, Any]:
     """Load a `.pt` artifact strictly with `weights_only=True` to reject untrusted pickle payloads."""
+    _require_torch("_safe_load_artifact")
     try:
         obj = torch.load(path, map_location="cpu", weights_only=True)
     except Exception as exc:
@@ -298,6 +322,7 @@ def compare_saved(
     sweep_ms: Sequence[int] = (1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 512),
 ) -> dict[str, Any]:
     """Compare two saved `.pt` run artifacts and optionally write the comparison JSON."""
+    _require_torch("compare_saved")
     a = _safe_load_artifact(path_a)
     b = _safe_load_artifact(path_b)
     rec_a = a.get("records", a.get("rec", []))
