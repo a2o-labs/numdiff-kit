@@ -62,6 +62,14 @@ def diff_stats(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
     }
 
 
+def raw_diff_tensors(a: torch.Tensor, b: torch.Tensor, name: str = "tensor") -> dict[str, Any]:
+    """Compare two PyTorch tensors at exact raw-bit granularity without `.float()` upcasting."""
+    from .artifacts import torch_tensor_to_raw
+    from .bitexact import diff_raw_tensors
+
+    return diff_raw_tensors(torch_tensor_to_raw(name, a), torch_tensor_to_raw(name, b))
+
+
 def capture(model: nn.Module, idx: torch.Tensor) -> tuple[torch.Tensor, list[dict[str, Any]]]:
     """Run forward pass once and record every leaf module's row-0 output in execution order."""
     records: list[dict[str, Any]] = []

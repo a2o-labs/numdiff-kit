@@ -22,15 +22,21 @@ import glob
 import importlib.metadata
 import json
 import os
+import math
 import platform
 import re
 import subprocess
 import warnings
 from typing import Any, Mapping
 
-import torch
-import torch.nn.functional as F
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover - optional for torchless Apple Metal/MLX hosts
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
 
+from .metal import is_mlx_metal_available, normalize_apple_arch_name, probe_metal_info
 from .tpu import is_xla_device, probe_tpu_info, resolve_device
 
 FINGERPRINT_SCHEMA_VERSION = "numdiff-kit.fingerprint.v1"
@@ -53,6 +59,8 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "torch_tpu_version",
         "torch_xla_version",
         "jax_version",
+        "mlx_version",
+        "mlx_lm_version",
     },
     "runtime": {
         "backend",
@@ -66,6 +74,10 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "miopen_version",
         "nccl_version",
         "rccl_version",
+        "metal_language_version",
+        "metal_math_mode",
+        "metal_fp_functions",
+        "macos_version",
     },
     "accelerator": {
         "device_type",
@@ -76,6 +88,10 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "tpu_device_kind",
         "drm_vendor_device",
         "sysfs_telemetry_available",
+        "apple_silicon_family",
+        "unified_memory_gib",
+        "max_recommended_working_set_gib",
+        "wired_limit_modified",
     },
     "topology": {
         "category",
@@ -109,6 +125,9 @@ ALLOWED_SCHEMA: dict[str, set[str]] = {
         "xla_ir_debug",
         "xla_hlo_debug",
         "xla_tpu_spmd_enabled",
+        "mlx_default_device",
+        "mlx_metal_fast_math",
+        "mps_fallback_enabled",
     },
 }
 
@@ -117,14 +136,24 @@ LEGACY_OPTIONAL_SCHEMA: dict[str, set[str]] = {
         "torch_tpu_version",
         "torch_xla_version",
         "jax_version",
+        "mlx_version",
+        "mlx_lm_version",
     },
     "runtime": {
         "cublas_version",
         "xla_runtime",
         "libtpu_version",
+        "metal_language_version",
+        "metal_math_mode",
+        "metal_fp_functions",
+        "macos_version",
     },
     "accelerator": {
         "tpu_device_kind",
+        "apple_silicon_family",
+        "unified_memory_gib",
+        "max_recommended_working_set_gib",
+        "wired_limit_modified",
     },
     "determinism_switches": {
         "float32_matmul_precision",
@@ -136,8 +165,18 @@ LEGACY_OPTIONAL_SCHEMA: dict[str, set[str]] = {
         "xla_ir_debug",
         "xla_hlo_debug",
         "xla_tpu_spmd_enabled",
+        "mlx_default_device",
+        "mlx_metal_fast_math",
+        "mps_fallback_enabled",
     },
 }
+
+_STATIC_CAPACITY_FLOAT_FIELDS: frozenset[str] = frozenset(
+    {
+        "accelerator.unified_memory_gib",
+        "accelerator.max_recommended_working_set_gib",
+    }
+)
 
 _FORBIDDEN_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     # IPv4 (4-part dotted decimal; version strings are stored in dedicated version fields,
@@ -649,12 +688,185 @@ def _infer_topology_category(backend: str, device_count: int) -> str:
     return "multi_accelerator_pcie"
 
 
+def _is_torch_mps_available() -> bool:
+    if torch is None:
+        return False
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    if mps is None or not hasattr(mps, "is_available"):
+        return False
+    try:
+        return bool(mps.is_available())
+    except Exception:
+        return False
+
+
+def _collect_fingerprint_torchless(
+    device_name: str,
+    env_map: Mapping[str, str],
+) -> dict[str, Any]:
+    """Build a complete schema-valid fingerprint without importing PyTorch."""
+    metal_info = probe_metal_info(env=env_map, active=(device_name in ("metal", "mlx")))
+    is_metal_req = device_name in ("metal", "mlx")
+
+    if is_metal_req:
+        run_dev = device_name
+        backend = "metal_mlx"
+        dev_type = "metal"
+        dev_count = 1 if is_mlx_metal_available(env=env_map) else 0
+        family = metal_info["apple_silicon_family"]
+        arch_name = normalize_apple_arch_name(family)
+        marketing_name = family
+    else:
+        run_dev = "cpu"
+        backend = "cpu"
+        dev_type = "cpu"
+        dev_count = 0
+        arch_name = None
+        marketing_name = None
+
+    sglang_val = _normalize_enum_env(
+        env_map, "SGLANG_DETERMINISTIC", {"0", "1", "true", "false"}, case_fold=True
+    )
+    if sglang_val == "unset":
+        sglang_val = _normalize_enum_env(
+            env_map, "SGLANG_ENABLE_DETERMINISTIC_INFERENCE", {"0", "1", "true", "false"}, case_fold=True
+        )
+
+    fp: dict[str, Any] = {
+        "schema_version": FINGERPRINT_SCHEMA_VERSION,
+        "run_device": run_dev,
+        "framework": {
+            "python_version": platform.python_version(),
+            "torch_version": None,
+            "torch_git_version": None,
+            "torch_tpu_version": None,
+            "torch_xla_version": None,
+            "jax_version": None,
+            "mlx_version": metal_info["mlx_version"],
+            "mlx_lm_version": metal_info["mlx_lm_version"],
+        },
+        "runtime": {
+            "backend": backend,
+            "driver_version": None,
+            "cuda_runtime": None,
+            "hip_runtime": None,
+            "xla_runtime": None,
+            "libtpu_version": None,
+            "cudnn_version": None,
+            "cublas_version": None,
+            "miopen_version": None,
+            "nccl_version": None,
+            "rccl_version": None,
+            "metal_language_version": metal_info["metal_language_version"],
+            "metal_math_mode": metal_info["metal_math_mode"],
+            "metal_fp_functions": metal_info["metal_fp_functions"],
+            "macos_version": metal_info["macos_version"],
+        },
+        "accelerator": {
+            "device_type": dev_type,
+            "device_count": dev_count,
+            "arch_name": arch_name,
+            "marketing_name": marketing_name,
+            "compute_capability": None,
+            "tpu_device_kind": None,
+            "drm_vendor_device": [],
+            "sysfs_telemetry_available": False,
+            "apple_silicon_family": metal_info["apple_silicon_family"],
+            "unified_memory_gib": metal_info["unified_memory_gib"],
+            "max_recommended_working_set_gib": metal_info["max_recommended_working_set_gib"],
+            "wired_limit_modified": metal_info["wired_limit_modified"],
+        },
+        "topology": {
+            "category": _infer_topology_category(backend, dev_count),
+        },
+        "cpu": {
+            "arch": platform.machine(),
+            "logical_cpus": int(os.cpu_count() or 1),
+            "torch_num_threads": None,
+            "mkldnn_available": False,
+            "mkl_available": False,
+        },
+        "determinism_switches": {
+            "torch_deterministic_algorithms": False,
+            "torch_deterministic_fill_uninitialized_memory": None,
+            "cublas_workspace_config": _normalize_enum_env(
+                env_map, "CUBLAS_WORKSPACE_CONFIG", {":4096:8", ":16:8"}
+            ),
+            "cudnn_deterministic": False,
+            "cudnn_benchmark": False,
+            "cuda_matmul_allow_tf32": False,
+            "cudnn_allow_tf32": False,
+            "float32_matmul_precision": None,
+            "preferred_blas_library": None,
+            "sdpa_backends_available": [],
+            "fp16_reduced_precision_reduction": None,
+            "bf16_reduced_precision_reduction": None,
+            "vllm_batch_invariant": _normalize_enum_env(
+                env_map, "VLLM_BATCH_INVARIANT", {"0", "1", "true", "false"}, case_fold=True
+            ),
+            "sglang_deterministic": sglang_val,
+            "tokenizers_parallelism": _normalize_enum_env(
+                env_map, "TOKENIZERS_PARALLELISM", {"true", "false", "0", "1"}, case_fold=True
+            ),
+            "xla_matmul_precision": None,
+            "xla_use_bf16": _normalize_enum_env(env_map, "XLA_USE_BF16", {"0", "1"}),
+            "xla_downcast_bf16": _normalize_enum_env(env_map, "XLA_DOWNCAST_BF16", {"0", "1"}),
+            "xla_ir_debug": _normalize_enum_env(env_map, "XLA_IR_DEBUG", {"0", "1"}),
+            "xla_hlo_debug": _normalize_enum_env(env_map, "XLA_HLO_DEBUG", {"0", "1"}),
+            "xla_tpu_spmd_enabled": _normalize_enum_env(
+                env_map, "XLA_USE_SPMD", {"0", "1", "true", "false"}, case_fold=True
+            ),
+            "mlx_default_device": metal_info["mlx_default_device"],
+            "mlx_metal_fast_math": metal_info["mlx_metal_fast_math"],
+            "mps_fallback_enabled": metal_info["mps_fallback_enabled"],
+        },
+    }
+
+    validate_fingerprint_allowlist(fp, require_all_current_keys=True)
+    return fp
+
+
 def collect_fingerprint(
-    device: str | torch.device = "auto",
+    device: str | Any = "auto",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Collect an allowlisted runtime environment fingerprint."""
     env_map: Mapping[str, str] = os.environ if env is None else env
+
+    if isinstance(device, str):
+        dev_low = device.strip().lower()
+        if dev_low in ("metal", "mlx"):
+            return _collect_fingerprint_torchless(dev_low, env_map)
+        if torch is None:
+            if dev_low == "auto":
+                target = "mlx" if is_mlx_metal_available(env=env_map) else "cpu"
+                return _collect_fingerprint_torchless(target, env_map)
+            if dev_low == "cpu":
+                return _collect_fingerprint_torchless("cpu", env_map)
+            raise RuntimeError(f"PyTorch is required for device {dev_low!r}")
+        if dev_low == "auto" and platform.system() == "Darwin":
+            if not torch.cuda.is_available():
+                if is_mlx_metal_available(env=env_map):
+                    return _collect_fingerprint_torchless("mlx", env_map)
+                if _is_torch_mps_available():
+                    return collect_fingerprint(device="mps", env=env_map)
+        if dev_low == "mps":
+            fp_mps = collect_fingerprint(device="cpu", env=env_map)
+            metal_info = fp_mps["accelerator"]
+            dev_count = 1 if _is_torch_mps_available() else 0
+            family = metal_info.get("apple_silicon_family")
+            fp_mps["run_device"] = "mps"
+            fp_mps["runtime"]["backend"] = "mps"
+            fp_mps["accelerator"]["device_type"] = "mps"
+            fp_mps["accelerator"]["device_count"] = dev_count
+            fp_mps["accelerator"]["arch_name"] = normalize_apple_arch_name(family)
+            fp_mps["accelerator"]["marketing_name"] = family
+            fp_mps["topology"]["category"] = _infer_topology_category("mps", dev_count)
+            validate_fingerprint_allowlist(fp_mps, require_all_current_keys=True)
+            return fp_mps
+
+    if torch is None:
+        raise RuntimeError("PyTorch is required for non-string torch.device fingerprints")
 
     if isinstance(device, torch.device):
         dev_type = device.type
@@ -666,6 +878,7 @@ def collect_fingerprint(
 
     on_xla = is_xla_device(dev_type)
     tpu_info = probe_tpu_info(env=env_map, active_xla=on_xla)
+    metal_info = probe_metal_info(env=env_map, active=False)
 
     hip_ver = getattr(torch.version, "hip", None)
     cuda_ver = getattr(torch.version, "cuda", None)
@@ -831,6 +1044,8 @@ def collect_fingerprint(
             "torch_tpu_version": tpu_info.get("torch_tpu_version"),
             "torch_xla_version": tpu_info["torch_xla_version"],
             "jax_version": tpu_info["jax_version"],
+            "mlx_version": metal_info["mlx_version"],
+            "mlx_lm_version": metal_info["mlx_lm_version"],
         },
         "runtime": {
             "backend": backend,
@@ -844,6 +1059,10 @@ def collect_fingerprint(
             "miopen_version": miopen_ver,
             "nccl_version": nccl_ver,
             "rccl_version": rccl_ver,
+            "metal_language_version": metal_info["metal_language_version"],
+            "metal_math_mode": metal_info["metal_math_mode"],
+            "metal_fp_functions": metal_info["metal_fp_functions"],
+            "macos_version": metal_info["macos_version"],
         },
         "accelerator": {
             "device_type": accel_dev_type,
@@ -854,6 +1073,10 @@ def collect_fingerprint(
             "tpu_device_kind": tpu_device_kind,
             "drm_vendor_device": amd_info["drm_vendor_device"],
             "sysfs_telemetry_available": bool(amd_info["sysfs_telemetry_available"]),
+            "apple_silicon_family": metal_info["apple_silicon_family"],
+            "unified_memory_gib": metal_info["unified_memory_gib"],
+            "max_recommended_working_set_gib": metal_info["max_recommended_working_set_gib"],
+            "wired_limit_modified": metal_info["wired_limit_modified"],
         },
         "topology": {
             "category": _infer_topology_category(backend, dev_count),
@@ -899,6 +1122,9 @@ def collect_fingerprint(
             "xla_tpu_spmd_enabled": _normalize_enum_env(
                 env_map, "XLA_USE_SPMD", {"0", "1", "true", "false"}, case_fold=True
             ),
+            "mlx_default_device": metal_info["mlx_default_device"],
+            "mlx_metal_fast_math": metal_info["mlx_metal_fast_math"],
+            "mps_fallback_enabled": metal_info["mps_fallback_enabled"],
         },
     }
 
@@ -951,6 +1177,17 @@ def validate_fingerprint_allowlist(
 
 
 def _validate_value(path: str, val: Any) -> None:
+    if path in _STATIC_CAPACITY_FLOAT_FIELDS:
+        if val is None:
+            return
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"Static capacity field {path} must be int, float, or None")
+        fval = float(val)
+        if not math.isfinite(fval) or not (0.0 < fval <= 4096.0):
+            raise ValueError(f"Static capacity field {path} out of allowed range (0.0, 4096.0]: {val!r}")
+        if isinstance(val, float) and round(val, 2) != val:
+            raise ValueError(f"Static capacity field {path} must have at most 2 decimal places: {val!r}")
+        return
     if val is None or isinstance(val, (bool, int)):
         return
     if isinstance(val, float):
@@ -966,5 +1203,8 @@ def _validate_value(path: str, val: Any) -> None:
             raise ValueError(f"Forbidden pattern matched in fingerprint value at {path}")
     # Reject IPv4 addresses in non-version fields
     if not path.endswith("_version") and path != "runtime.hip_runtime":
-        if re.search(r"(?<![\d.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\d.])", val):
+        if _IPV4_VALUE_RE.search(val):
             raise ValueError(f"IPv4-shaped address not allowed in fingerprint value at {path}")
+    # Reject serial-like long hex tokens outside framework.torch_git_version
+    if path != "framework.torch_git_version" and _SERIAL_HEX_RE.search(val):
+        raise ValueError(f"Long hex/serial token not allowed in fingerprint value at {path}")

@@ -16,7 +16,10 @@ import re
 import warnings
 from typing import Any, Mapping
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - optional for torchless Apple Metal/MLX hosts
+    torch = None  # type: ignore[assignment]
 
 TPU_MATMUL_PRECISIONS: tuple[str, ...] = ("default", "high", "highest")
 _NATIVE_TPU_TO_CANONICAL_PREC = {"medium": "default", "high": "high", "highest": "highest"}

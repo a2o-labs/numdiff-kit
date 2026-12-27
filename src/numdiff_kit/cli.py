@@ -1,7 +1,7 @@
 # Copyright 2026 The numdiff-kit Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Command-line interface for `numdiff-kit` (`fingerprint`, `run`, `compare`, `report`)."""
+"""Command-line interface for `numdiff-kit` (`fingerprint`, `run`, `compare`, `report`, `trisilicon`)."""
 
 from __future__ import annotations
 
@@ -11,14 +11,18 @@ import sys
 from typing import Sequence
 
 from . import __version__
-from .compare import compare_saved
-from .fingerprint import collect_fingerprint
-from .model import DEFAULT_CTX, DEFAULT_VOCAB
-from .report import build_report_from_compare, render_markdown_report
-from .runner import run_suite
+
+_DEFAULT_VOCAB = 50257
+_DEFAULT_CTX = 1024
 
 
 def build_parser() -> argparse.ArgumentParser:
+    try:
+        from .model import DEFAULT_CTX, DEFAULT_VOCAB
+    except ImportError:
+        DEFAULT_VOCAB = _DEFAULT_VOCAB
+        DEFAULT_CTX = _DEFAULT_CTX
+
     parser = argparse.ArgumentParser(
         prog="numdiff-kit",
         description="Single-variable numerical diff runner, layer-wise comparator, and allowlisted runtime fingerprinter.",
@@ -28,7 +32,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 1. fingerprint
     p_fp = sub.add_parser("fingerprint", help="Collect an allowlisted runtime environment fingerprint.")
-    p_fp.add_argument("--device", default="auto", help="Target device (`auto`, `cpu`, `cuda`, `tpu`, `xla`).")
+    p_fp.add_argument(
+        "--device",
+        default="auto",
+        help="Target device (`auto`, `cpu`, `cuda`, `tpu`, `xla`, `metal`, `mlx`, `mps`).",
+    )
     p_fp.add_argument("--out", default=None, help="Optional path to write fingerprint JSON.")
 
     # 2. run
@@ -99,6 +107,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--max-ulp-threshold", type=int, default=None, help="Caller max ULP diff threshold.")
     p_rep.add_argument("--max-argmax-flips", type=int, default=None, help="Caller max top-1 token flip threshold.")
 
+    # 5. trisilicon
+    p_tri = sub.add_parser(
+        "trisilicon",
+        help="Compare CUDA, ROCm, and Apple Metal artifacts pairwise at raw-bit 0-ULP granularity.",
+    )
+    p_tri.add_argument("--cuda", required=True, help="Path to CUDA `.pt` or `.npz` artifact.")
+    p_tri.add_argument("--rocm", required=True, help="Path to ROCm `.pt` or `.npz` artifact.")
+    p_tri.add_argument("--metal", required=True, help="Path to Apple Metal `.pt` or `.npz` artifact.")
+    p_tri.add_argument("--cuda-fp", default=None, help="Optional path to CUDA fingerprint JSON.")
+    p_tri.add_argument("--rocm-fp", default=None, help="Optional path to ROCm fingerprint JSON.")
+    p_tri.add_argument("--metal-fp", default=None, help="Optional path to Apple Metal fingerprint JSON.")
+    p_tri.add_argument("--out-json", default=None, help="Optional path to write validated `trisilicon.v1` JSON.")
+    p_tri.add_argument("--out-md", default=None, help="Optional path to write rendered Markdown report.")
+    p_tri.add_argument("--max-ulp", type=int, default=0, help="Maximum allowed finite ULP distance (default: 0).")
+    p_tri.add_argument("--max-bit-flips", type=int, default=0, help="Maximum allowed bit flips per pair (default: 0).")
+    p_tri.add_argument(
+        "--plant-fault",
+        default="none",
+        choices=["none", "flip_1bit", "neg_zero", "swap_tensor"],
+        help="Optional isolated fault injection mode (default: `none`).",
+    )
+
     return parser
 
 
@@ -112,6 +142,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.cmd == "fingerprint":
+            from .fingerprint import collect_fingerprint
+
             fp = collect_fingerprint(device=args.device)
             out_str = json.dumps(fp, indent=2)
             if args.out:
@@ -121,6 +153,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.cmd == "run":
+            from .runner import run_suite
+
             parsed_seqlens = None
             if args.seqlens:
                 parsed_seqlens = [int(x.strip()) for x in str(args.seqlens).split(",") if x.strip()]
@@ -150,6 +184,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.cmd == "compare":
+            from .compare import compare_saved
+
             res = compare_saved(
                 path_a=args.a,
                 path_b=args.b,
@@ -163,6 +199,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.cmd == "report":
+            from .report import build_report_from_compare, render_markdown_report
+
             with open(args.compare_json, "r", encoding="utf-8") as f:
                 cmp_doc = json.load(f)
             rep_doc = build_report_from_compare(
@@ -180,6 +218,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f.write(md_text + "\n")
             print(md_text)
             return int(rep_doc["exit_code"])
+
+        if args.cmd == "trisilicon":
+            from .trisilicon import render_trisilicon_markdown, run_trisilicon, validate_trisilicon_schema
+
+            doc = run_trisilicon(
+                cuda=args.cuda,
+                rocm=args.rocm,
+                metal=args.metal,
+                cuda_fp=args.cuda_fp,
+                rocm_fp=args.rocm_fp,
+                metal_fp=args.metal_fp,
+                max_ulp=int(args.max_ulp),
+                max_bit_flips=int(args.max_bit_flips),
+                plant_fault=args.plant_fault,
+            )
+            validate_trisilicon_schema(doc)
+            md_text = render_trisilicon_markdown(doc)
+            if args.out_json:
+                with open(args.out_json, "w", encoding="utf-8") as f:
+                    json.dump(doc, f, indent=2)
+            if args.out_md:
+                with open(args.out_md, "w", encoding="utf-8") as f:
+                    f.write(md_text + "\n")
+            print(md_text)
+            return int(doc["exit_code"])
 
     except Exception as exc:
         print(f"numdiff-kit error: {exc}", file=sys.stderr)
