@@ -333,15 +333,17 @@ def torch_tensor_to_raw(name: str, tensor: Any) -> RawTensor:
         torch.bfloat16: "bfloat16",
         torch.float16: "float16",
         torch.float32: "float32",
-        torch.uint16: "uint16",
         torch.int16: "int16",
         torch.uint8: "uint8",
         torch.int8: "int8",
-        torch.uint32: "uint32",
         torch.int32: "int32",
         torch.int64: "int64",
         torch.bool: "bool",
     }
+    for _attr in ("uint16", "uint32"):
+        _dt = getattr(torch, _attr, None)
+        if _dt is not None:
+            torch_dtype_map[_dt] = _attr
     dtype_name = torch_dtype_map.get(tensor.dtype)
     if dtype_name is None:
         raise ValueError(f"Unsupported torch tensor dtype for raw extraction: {tensor.dtype!r}")
