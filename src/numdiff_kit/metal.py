@@ -22,6 +22,8 @@ METAL_FP_FUNCTIONS: frozenset[str] = frozenset({"precise", "fast"})
 
 _METAL_LANG_RE = re.compile(r"^metal[0-9]+\.[0-9]+$")
 _APPLE_SILICON_FAMILY_RE = re.compile(r"^Apple M[1-9][0-9]?(?: (?:Pro|Max|Ultra))?$")
+_MLX_ARCH_RE = re.compile(r"^applegpu_g[0-9]{2}[a-z0-9]{0,4}$")
+_DISABLE_COMPILE_ZERO_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 
 
 def _import_mlx() -> Any | None:
@@ -169,11 +171,36 @@ def _probe_wired_limit_modified(mx: Any, dev_info: Mapping[str, Any] | None) -> 
     return None
 
 
+def _sanitize_mlx_architecture(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    m = _MLX_ARCH_RE.match(cleaned)
+    return m.group(0) if m else None
+
+
+def is_mlx_nax_available(mx: Any | None = None) -> bool | None:
+    """Directly query ``mx.metal.is_nax_available()`` (returns ``None`` if unavailable)."""
+    mod = _import_mlx() if mx is None else mx
+    if mod is None:
+        return None
+    metal_mod = getattr(mod, "metal", None)
+    fn = getattr(metal_mod, "is_nax_available", None) if metal_mod is not None else None
+    if not callable(fn):
+        return None
+    try:
+        return bool(fn())
+    except Exception:
+        return None
+
+
 def probe_metal_info(
     env: Mapping[str, str] | None = None,
     active: bool = False,
 ) -> dict[str, Any]:
-    """Collect the 13 allowlisted Apple Metal / MLX / MPS fingerprint fields."""
+    """Collect the allowlisted Apple Metal / MLX / MPS fingerprint fields."""
     del active
     from .fingerprint import _normalize_enum_env, _sanitize_version_token
 
@@ -196,12 +223,24 @@ def probe_metal_info(
             metal_lang_ver = cleaned_lang
 
     mlx_default_dev = _detect_mlx_default_device(mx)
+    mlx_is_nax = is_mlx_nax_available(mx)
     mlx_metal_fast_math = _normalize_enum_env(
         env_map, "MLX_METAL_FAST_MATH", {"0", "1", "true", "false"}, case_fold=True
     )
     mps_fallback_enabled = _normalize_enum_env(
         env_map, "PYTORCH_ENABLE_MPS_FALLBACK", {"0", "1"}, case_fold=True
     )
+    # MLX checks `std::getenv("MLX_DISABLE_COMPILE") != nullptr`; NEVER use `_normalize_enum_env`!
+    mlx_disable_compile_present = "MLX_DISABLE_COMPILE" in env_map
+    raw_dc = env_map.get("MLX_DISABLE_COMPILE")
+    mlx_disable_compile_zero_trap = bool(
+        mlx_disable_compile_present
+        and str("" if raw_dc is None else raw_dc).strip().lower() in _DISABLE_COMPILE_ZERO_VALUES
+    )
+    mlx_enable_tf32 = _normalize_enum_env(env_map, "MLX_ENABLE_TF32", {"0", "1"}, case_fold=True)
+    mlx_enable_int8_qmm = _normalize_enum_env(env_map, "MLX_ENABLE_INT8_QMM", {"0", "1"}, case_fold=True)
+    mlx_compile_recompute = _normalize_enum_env(env_map, "MLX_COMPILE_RECOMPUTE", {"0", "1"}, case_fold=True)
+    mlx_metal_fast_synch = _normalize_enum_env(env_map, "MLX_METAL_FAST_SYNCH", {"0", "1"}, case_fold=True)
 
     if not is_darwin:
         return {
@@ -212,11 +251,19 @@ def probe_metal_info(
             "metal_fp_functions": None,
             "macos_version": None,
             "apple_silicon_family": None,
+            "mlx_architecture": None,
+            "mlx_is_nax_available": mlx_is_nax,
             "unified_memory_gib": None,
             "max_recommended_working_set_gib": None,
             "wired_limit_modified": None,
             "mlx_default_device": mlx_default_dev,
             "mlx_metal_fast_math": mlx_metal_fast_math,
+            "mlx_disable_compile_present": mlx_disable_compile_present,
+            "mlx_disable_compile_zero_trap": mlx_disable_compile_zero_trap,
+            "mlx_enable_tf32": mlx_enable_tf32,
+            "mlx_enable_int8_qmm": mlx_enable_int8_qmm,
+            "mlx_compile_recompute": mlx_compile_recompute,
+            "mlx_metal_fast_synch": mlx_metal_fast_synch,
             "mps_fallback_enabled": mps_fallback_enabled,
         }
 
@@ -238,8 +285,10 @@ def probe_metal_info(
 
     dev_info = _read_mlx_device_info(mx)
     family: str | None = None
+    mlx_arch: str | None = None
     if dev_info is not None:
         family = _sanitize_apple_silicon_family(dev_info.get("device_name"))
+        mlx_arch = _sanitize_mlx_architecture(dev_info.get("architecture"))
     if family is None:
         family = _sanitize_apple_silicon_family(_run_sysctl("machdep.cpu.brand_string"))
 
@@ -265,10 +314,18 @@ def probe_metal_info(
         "metal_fp_functions": metal_fp_functions,
         "macos_version": macos_ver,
         "apple_silicon_family": family,
+        "mlx_architecture": mlx_arch,
+        "mlx_is_nax_available": mlx_is_nax,
         "unified_memory_gib": unified_gib,
         "max_recommended_working_set_gib": ws_gib,
         "wired_limit_modified": wired_mod,
         "mlx_default_device": mlx_default_dev,
         "mlx_metal_fast_math": mlx_metal_fast_math,
+        "mlx_disable_compile_present": mlx_disable_compile_present,
+        "mlx_disable_compile_zero_trap": mlx_disable_compile_zero_trap,
+        "mlx_enable_tf32": mlx_enable_tf32,
+        "mlx_enable_int8_qmm": mlx_enable_int8_qmm,
+        "mlx_compile_recompute": mlx_compile_recompute,
+        "mlx_metal_fast_synch": mlx_metal_fast_synch,
         "mps_fallback_enabled": mps_fallback_enabled,
     }

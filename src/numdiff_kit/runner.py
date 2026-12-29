@@ -699,6 +699,11 @@ def run_suite(
         del l_tf32, r_tf32
         _pace_gpu(device, inter_step_sleep_ms, empty_cache=True)
 
+    # E6 (MLX/NAX): Dual-subprocess isolated MLX_ENABLE_TF32=0 vs 1 probe
+    from .mlx_tf32_probe import run_e6_mlx_tf32_probe
+
+    exps["E6_mlx_tf32_off_vs_on"] = run_e6_mlx_tf32_probe(seed=seed)
+
     # E6 (TPU/XLA): MXU float32 matmul precision tiers (`default` / `high` / `highest`)
     if on_xla:
         if dtype_str != "float32":

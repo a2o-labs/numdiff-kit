@@ -129,6 +129,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional isolated fault injection mode (default: `none`).",
     )
 
+    # 6. mlx-tf32-probe
+    p_e6 = sub.add_parser(
+        "mlx-tf32-probe",
+        help="Run dual-subprocess isolated E6_mlx_tf32_off_vs_on probe (MLX_ENABLE_TF32=0 vs 1).",
+    )
+    p_e6.add_argument("--seed", type=int, default=42, help="Deterministic public probe seed (default: 42).")
+    p_e6.add_argument(
+        "--force-run-for-dryrun",
+        action="store_true",
+        help="Run dual-subprocess probe even when MLX NAX is unavailable (for M1-M4 / CPU dry-run).",
+    )
+    p_e6.add_argument(
+        "--no-polar-express",
+        action="store_true",
+        help="Skip optional zipsr_mlx polar_express_ortho FP32 probe.",
+    )
+    p_e6.add_argument("--out-json", default=None, help="Optional path to write E6 JSON output.")
+
     return parser
 
 
@@ -243,6 +261,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f.write(md_text + "\n")
             print(md_text)
             return int(doc["exit_code"])
+
+        if args.cmd == "mlx-tf32-probe":
+            from .mlx_tf32_probe import run_e6_mlx_tf32_probe
+
+            doc = run_e6_mlx_tf32_probe(
+                seed=int(args.seed),
+                force_run_for_dryrun=bool(args.force_run_for_dryrun),
+                include_polar_express=not bool(args.no_polar_express),
+            )
+            out_str = json.dumps(doc, indent=2)
+            if args.out_json:
+                with open(args.out_json, "w", encoding="utf-8") as f:
+                    f.write(out_str + "\n")
+            print(out_str)
+            return 0 if doc.get("status") in ("ok", "not_applicable") else 1
 
     except Exception as exc:
         print(f"numdiff-kit error: {exc}", file=sys.stderr)
