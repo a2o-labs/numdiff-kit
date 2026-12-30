@@ -585,9 +585,11 @@ class TestNewProbeAxesUnitCPU(unittest.TestCase):
         orig_tf32 = bool(getattr(torch.backends.cuda.matmul, "allow_tf32", False))
         orig_fp16 = bool(getattr(torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", True))
         orig_bf16 = bool(getattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", True))
+        rocm_hidden_gpu = getattr(torch.version, "hip", None) is not None and not torch.cuda.is_available()
         try:
-            torch.backends.cuda.matmul.allow_tf32 = not orig_tf32
-            self.assertEqual(bool(torch.backends.cuda.matmul.allow_tf32), not orig_tf32)
+            if not rocm_hidden_gpu:
+                torch.backends.cuda.matmul.allow_tf32 = not orig_tf32
+                self.assertEqual(bool(torch.backends.cuda.matmul.allow_tf32), not orig_tf32)
             torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = not orig_fp16
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = not orig_bf16
             self.assertEqual(bool(torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction), not orig_fp16)
