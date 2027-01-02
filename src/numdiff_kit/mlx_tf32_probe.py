@@ -24,10 +24,19 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from .bitexact import RawTensor, diff_raw_tensors
 from .metal import is_mlx_nax_available, probe_metal_info
+
+
+def _require_numpy() -> Any:
+    try:
+        import numpy as np
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "numdiff_kit.mlx_tf32_probe requires 'numpy' to run the E6 MLX TF32 probe "
+            "(install with: pip install numpy)."
+        ) from exc
+    return np
 
 E6_MLX_TF32_SCHEMA = "numdiff_kit.e6_mlx_tf32.v1"
 _NOT_APPLICABLE_REASON = (
@@ -50,6 +59,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _fp32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    np = _require_numpy()
     u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
     is_nan = ((u32 & np.uint32(0x7F800000)) == np.uint32(0x7F800000)) & (
         (u32 & np.uint32(0x007FFFFF)) != np.uint32(0)
@@ -62,10 +72,12 @@ def _fp32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
 
 
 def _bf16_u16_to_fp32(arr_u16: np.ndarray) -> np.ndarray:
+    np = _require_numpy()
     return (arr_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
 
 
 def _build_shared_inputs(seed: int) -> dict[str, np.ndarray]:
+    np = _require_numpy()
     rng = np.random.default_rng(int(seed))
     arrays: dict[str, np.ndarray] = {
         "matmul_a": rng.standard_normal((128, 512)).astype(np.float32) * np.float32(0.25),
@@ -112,12 +124,14 @@ def _build_shared_inputs(seed: int) -> dict[str, np.ndarray]:
 
 
 def _np_rmsnorm(x: np.ndarray, w: np.ndarray, eps: float = 1e-5) -> np.ndarray:
+    np = _require_numpy()
     xf = x.astype(np.float32)
     var = np.mean(xf * xf, axis=-1, keepdims=True)
     return (xf / np.sqrt(var + np.float32(eps))) * w.astype(np.float32)
 
 
 def _np_sdpa(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
+    np = _require_numpy()
     scale = np.float32(1.0 / math.sqrt(q.shape[-1]))
     scores = np.matmul(q, np.swapaxes(k, -1, -2)) * scale
     scores = scores - np.max(scores, axis=-1, keepdims=True)
@@ -129,6 +143,7 @@ def _np_sdpa(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
 def _np_tinygpt_forward(
     data: Any, *, use_bf16: bool
 ) -> tuple[dict[str, np.ndarray], list[str]]:
+    np = _require_numpy()
     def _cast(arr: np.ndarray) -> np.ndarray:
         if use_bf16:
             return _bf16_u16_to_fp32(_fp32_to_bf16_u16(arr))
@@ -171,6 +186,7 @@ def _np_tinygpt_forward(
 def _mlx_tinygpt_forward(
     mx: Any, data: Any, *, use_bf16: bool
 ) -> tuple[dict[str, np.ndarray], list[str]]:
+    np = _require_numpy()
     dt = mx.bfloat16 if use_bf16 else mx.float32
 
     def _arr(key: str) -> Any:
@@ -238,6 +254,7 @@ def _run_worker(
     if "MLX_DISABLE_COMPILE" in os.environ:
         raise RuntimeError("MLX_DISABLE_COMPILE must never be set in E6 worker subprocesses")
 
+    np = _require_numpy()
     data = np.load(inputs_npz)
     mx: Any | None = None
     try:
@@ -324,6 +341,7 @@ def _run_worker(
 def _compare_pair(
     name: str, a: np.ndarray, b: np.ndarray, *, dtype_name: str
 ) -> dict[str, Any]:
+    np = _require_numpy()
     ra = RawTensor(name, dtype_name, tuple(int(s) for s in a.shape), np.ascontiguousarray(a).tobytes())
     rb = RawTensor(name, dtype_name, tuple(int(s) for s in b.shape), np.ascontiguousarray(b).tobytes())
     diff = diff_raw_tensors(ra, rb)
@@ -366,6 +384,7 @@ def run_e6_mlx_tf32_probe(
             "dryrun_forced": False,
         }
 
+    np = _require_numpy()
     with tempfile.TemporaryDirectory(prefix="numdiff_e6_mlx_tf32_") as td_str:
         td = Path(td_str)
         inputs_npz = td / "inputs.npz"

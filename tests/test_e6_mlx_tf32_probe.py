@@ -108,6 +108,7 @@ def test_e6_mlx_tf32_not_applicable_without_nax(monkeypatch: pytest.MonkeyPatch)
 def test_e6_mlx_tf32_force_dryrun_dual_subprocess_and_strips_disable_compile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    pytest.importorskip("numpy")
     # Even if parent env has the MLX_DISABLE_COMPILE=0 trap, E6 strips it from children.
     monkeypatch.setenv("MLX_DISABLE_COMPILE", "0")
     out_json = tmp_path / "e6_dryrun.json"
