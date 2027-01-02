@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 """Offline CPU unit tests for the unified Harbor v1.4 adapter."""
 
 from __future__ import annotations

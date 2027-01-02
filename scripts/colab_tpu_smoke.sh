@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 #
 # Single-process Cloud TPU / Colab TPU (v5e-1, PyTorch/XLA) smoke test.
 # Preserves the runtime's preinstalled PyTorch/XLA and libtpu stack, runs allowlisted

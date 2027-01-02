@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """Layer-by-layer numerical comparator, ULP distance calculator, and GEMM row-count sweep."""
 

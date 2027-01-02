@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """CPU tests for MLX 0.33.0 fingerprint telemetry and E6_mlx_tf32_off_vs_on dual-subprocess probe."""
 

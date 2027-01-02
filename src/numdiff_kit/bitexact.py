@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """Pure-stdlib raw-bit 0-ULP comparator for IEEE-754 floats and packed integers.
 

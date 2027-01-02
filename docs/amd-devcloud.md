@@ -18,7 +18,7 @@ python3 -c "import torch; print(torch.__version__, torch.version.hip, torch.cuda
 pip install --no-deps -e .
 
 # Or install directly from Git without pulling PyPI torch
-pip install --no-deps git+https://github.com/a2o-labs/numdiff-kit.git
+pip install --no-deps git+https://github.com/Hesperel/numdiff-kit.git
 
 # Verify PyTorch / HIP versions are unchanged after install
 python3 -c "import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available(), torch.cuda.get_device_name(0))"

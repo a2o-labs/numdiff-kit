@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 #
 # Manual GPU smoke test for local or cloud CUDA/ROCm accelerators.
 # Writes artifacts into `out/` (or the directory passed as $1).

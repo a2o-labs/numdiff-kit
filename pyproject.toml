@@ -8,7 +8,7 @@ version = "0.2.0rc1"
 description = "Single-variable numerical diff runner, layer-wise divergence locator, and allowlisted runtime fingerprinter for PyTorch inference."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "Apache-2.0"}
+license = {text = "MIT"}
 authors = [
     {name = "The numdiff-kit Authors"}
 ]
@@ -17,7 +17,7 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -42,8 +42,8 @@ dev = [
 numdiff-kit = "numdiff_kit.cli:main"
 
 [project.urls]
-Repository = "https://github.com/a2o-labs/numdiff-kit"
-Issues = "https://github.com/a2o-labs/numdiff-kit/issues"
+Repository = "https://github.com/Hesperel/numdiff-kit"
+Issues = "https://github.com/Hesperel/numdiff-kit/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

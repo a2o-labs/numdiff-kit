@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """Zero-PyTorch-first raw-byte artifact loader/writer for `.pt` and `.npz` bundles.
 

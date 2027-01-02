@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """Verify that every cell in the README 'Sample results' tables matches the run artifact JSONs."""
 

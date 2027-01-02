@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """Comprehensive CPU tests for Apple Metal/MLX fingerprinting, `.npz` artifacts, `[BG-NDK-1..2]`, and TriSilicon 0-ULP CLI."""
 

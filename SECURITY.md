@@ -13,6 +13,6 @@ Specifically regarding data hygiene and artifact loading:
 
 Please report security issues or allowlist bypasses via GitHub Security Advisories on the repository:
 
-- `https://github.com/a2o-labs/numdiff-kit/security/advisories`
+- `https://github.com/Hesperel/numdiff-kit/security/advisories`
 
 Please include a minimal reproduction command and do not include real credentials or private host data in the report.

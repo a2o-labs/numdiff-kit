@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """PyTorch/XLA TPU device resolution, synchronization, precision switching, and allowlisted probing.
 

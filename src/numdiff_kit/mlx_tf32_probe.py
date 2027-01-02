@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """Dual-subprocess isolated `E6_mlx_tf32_off_vs_on` probe for Apple M5+/M6 NAX & MLX >= 0.33.0.
 

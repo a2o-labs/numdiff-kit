@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """Step-0 RLVR reload `weights_sha256` parity verifier (pure stdlib, zero torch/vllm).
 

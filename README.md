@@ -19,13 +19,13 @@
 ## Installation
 
 ```bash
-pip install git+https://github.com/a2o-labs/numdiff-kit.git
+pip install git+https://github.com/Hesperel/numdiff-kit.git
 ```
 
 For local development and running the test suite:
 
 ```bash
-git clone https://github.com/a2o-labs/numdiff-kit.git
+git clone https://github.com/Hesperel/numdiff-kit.git
 cd numdiff-kit
 pip install -e ".[dev]"
 pytest -v
@@ -78,7 +78,7 @@ jobs:
       - name: Install PyTorch (CPU) and numdiff-kit
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install git+https://github.com/a2o-labs/numdiff-kit.git
+          pip install git+https://github.com/Hesperel/numdiff-kit.git
 
       - name: Run baseline and candidate checks
         run: |
@@ -268,4 +268,4 @@ The tables below are generated directly from single-GPU `numdiff-kit run` artifa
 - Google Cloud TPU / Colab TPU (`v5e-1`, PyTorch/XLA) guide: [`docs/colab-tpu.md`](docs/colab-tpu.md)
 - Security policy: [`SECURITY.md`](SECURITY.md)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- License: Apache License 2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE))
+- License: MIT License ([`LICENSE`](LICENSE))

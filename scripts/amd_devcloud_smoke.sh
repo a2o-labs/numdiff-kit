@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 #
 # Headless datacenter GPU smoke test for AMD Developer Cloud (ROCm / MI300X / gfx942).
 # Preserves the container's preinstalled ROCm PyTorch stack, disables desktop

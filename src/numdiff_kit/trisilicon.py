@@ -1,5 +1,5 @@
 # Copyright 2026 The numdiff-kit Authors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 
 """Three-vendor (CUDA / ROCm / Apple Metal) 0-ULP comparator, fault injector, and reporter."""
 
